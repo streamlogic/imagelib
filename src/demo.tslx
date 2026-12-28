@@ -35,7 +35,7 @@ export function Demo2<const Width extends number, const Height extends number, c
 
     const rgb = DemosaicLossy(pattern)(source);
     const [rgb1, rgb2] = ForkImg(2)(rgb);
-    const blue = HueFilter(240, 25)(rgb1);
+    const blue = HueFilter(256, 25)(rgb1);
     const delayed = PixelBuf(32)(rgb2);
     const masked = ApplyMask(black)(delayed, blue);
 
