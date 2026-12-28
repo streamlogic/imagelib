@@ -81,10 +81,11 @@ function hueFilterRn(target: UInt<9>, tolerance: uint8, delta_min: UInt<8>) {
     const diff_x64 = uint16(mid_c - min_c) << 6;
     const raw_diff = int16(target) - int16(sector_base);
     const d_base = (raw_diff > 191) ? raw_diff - 384 : (raw_diff < -192) ? raw_diff + 384 : raw_diff;
-    const base_term = d_base * int16(delta);
-    const hue_error = base_term + (is_descending ? int16(diff_x64) : -int16(diff_x64));
-    const abs_hue_error = uint16(hue_error < 0 ? -hue_error : hue_error);
-    const tol_bound = tolerance #* delta;
+    // Up to 256 * 255 in magnitude with the offset below, which overflows int16.
+    const base_term = int<18>(d_base) * int<18>(delta);
+    const hue_error = base_term + (is_descending ? int<18>(diff_x64) : -int<18>(diff_x64));
+    const abs_hue_error = uint<18>(hue_error < 0 ? -hue_error : hue_error);
+    const tol_bound = uint<18>(tolerance #* delta);
     const hit: bit = (abs_hue_error <= tol_bound && delta >= delta_min) ? 1 : 0;
     return vec(hit);
   }
