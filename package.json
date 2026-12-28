@@ -17,14 +17,17 @@
     "dist/**/*.d.ts"
   ],
   "scripts": {
-    "build": "jrbc -p tsconfig.json --noEmit false --declaration --outDir dist",
-    "prepack": "npm run build"
+    "build": "jrbc -p tsconfig.json --noEmit false --declaration --outDir dist --tsBuildInfoFile dist/tsconfig.tsbuildinfo",
+    "prepack": "npm run build",
+    "docs": "npm run build && typedoc"
   },
   "peerDependencies": {
     "@streamlogic/jackrabbit": "^0.1.0-0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "sharp": "^0.35.6"
+    "sharp": "^0.35.6",
+    "typedoc": "^0.28.20",
+    "typedoc-plugin-markdown": "^4.14.2"
   }
 }

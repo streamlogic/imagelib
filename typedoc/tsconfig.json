@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "es2025",
+    "lib": ["es2025"],
+    "module": "node16",
+    "moduleResolution": "node16",
+    "strict": false,
+    "skipLibCheck": true,
+    "types": [],
+    "noEmit": true
+  },
+  "files": [
+    "jackrabbit-globals.d.ts",
+    "../dist/conversions.d.ts",
+    "../dist/composition.d.ts",
+    "../dist/filters.d.ts"
+  ]
+}
