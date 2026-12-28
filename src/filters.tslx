@@ -1,0 +1,122 @@
+import { pipeline, flatten, breakpar } from "@streamlogic/jackrabbit/core/hls";
+import { PixelMap } from "./cores";
+import { vec } from "@streamlogic/jackrabbit/core";
+import { Binary, BinaryPxl, PxlKind, PxlTypeOf, PxlValue, Rgb, RgbPxl, RgbT } from "./pixel";
+import { ImgStream } from "./image";
+
+@kernel
+function channelFn<const CH extends number, const B extends number>(channel: number) {
+  return function (pxl: PxlValue<CH, B>): PxlValue<1, B> {
+    return vec(pxl[channel]);
+  };
+}
+
+/**
+ * Extracts one channel of an image, as a gray image.
+ *
+ * @param channel The index of the channel, from 0, in the order of the pixel's kind: for `Rgb`, 0 is red, 1 green and 2 blue.
+ *
+ * @returns A module that takes a stream of any pixel type and returns a stream of `'gray'` pixels of
+ * the same size, with as many bits as a channel of the input.
+ *
+ * @example
+ * const green = Channel(1)(rgb);
+ */
+@module('logic')
+export function Channel(channel: uint8) {
+  return function <const Width extends number, const Height extends number, const CH extends number, const B extends number, const PT extends PxlTypeOf<PxlKind, CH, B>>(img: ImgStream<Width, Height, PT>) {
+    const itype = typeOf<PT>();
+    const otype = typeOf<PxlTypeOf<'gray', 1, B>>();
+    return PixelMap(itype, otype, channelFn<CH, B>(channel))(img);
+  }
+}
+
+// Hue filter kernel function with target hue, tolerance, and minimum delta constraints.
+// Efficiently performs hue-based filtering without division.
+
+// Hue targets, in 1/384ths of a turn (64 per 60 degrees)
+// 0 / 384: Red
+// 64: Yellow
+// 128: Green
+// 192: Cyan
+// 256: Blue
+// 320: Magenta
+
+// Δ < 15 (Noise Floor): Pure sensor noise territory. Even on clean sensors, thermal/quantization noise of ± 2 to 3 LSBs per channel will cause Hue to jump wildly. Always reject anything below 15.
+// Δ ≥ 25 to 35 (General Purpose): The sweet spot for most lighting conditions. Strips out grays/whites and deep shadows while keeping muted/pastel colors.
+// Δ ≥ 50+ (High-Confidence / Vivid Only): Best when dealing with heavy sensor noise, or strong glare where washed-out reflections might bleed into your mask.
+
+@kernel
+function hueFilterRn(target: UInt<9>, tolerance: uint8, delta_min: UInt<8>) {
+  return function (rgb: RgbPxl): BinaryPxl {
+    pipeline();
+    const r = rgb[0];
+    const g = rgb[1];
+    const b = rgb[2];
+    var min_c: UInt<8>;
+    var mid_c: UInt<8>;
+    var max_c: UInt<8>;
+    var sector_base: UInt<10>;
+    var is_descending: bit;
+    if (r >= g && r >= b) {
+      max_c = r;
+      is_descending = g < b;
+      min_c = is_descending ? g : b;
+      mid_c = is_descending ? b : g;
+      sector_base = is_descending ? 384 : 0;
+    } else if (g >= r && g >= b) {
+      max_c = g;
+      is_descending = b < r;
+      min_c = is_descending ? b : r;
+      mid_c = is_descending ? r : b;
+      sector_base = 128;
+    } else {
+      max_c = b;
+      is_descending = r < g;
+      min_c = is_descending ? r : g;
+      mid_c = is_descending ? g : r;
+      sector_base = 256;
+    }
+    const delta = max_c - min_c;
+    const diff_x64 = uint16(mid_c - min_c) << 6;
+    const raw_diff = int16(target) - int16(sector_base);
+    const d_base = (raw_diff > 191) ? raw_diff - 384 : (raw_diff < -192) ? raw_diff + 384 : raw_diff;
+    const base_term = d_base * int16(delta);
+    const hue_error = base_term + (is_descending ? int16(diff_x64) : -int16(diff_x64));
+    const abs_hue_error = uint16(hue_error < 0 ? -hue_error : hue_error);
+    const tol_bound = tolerance #* delta;
+    const hit: bit = (abs_hue_error <= tol_bound && delta >= delta_min) ? 1 : 0;
+    return vec(hit);
+  }
+}
+
+
+/**
+ * Selects the pixels of an RGB image by their hue: 1 where the hue is close enough to the target and
+ * the color is strong enough, and 0 elsewhere. It works without a division, unlike `ToHsv`.
+ *
+ * Hues are in 1/384ths of a turn, not in degrees: multiply degrees by 16/15. Red is 0, yellow 64, green 128, cyan 192, blue 256 and magenta 320.
+ *
+ * The strength of a color is its delta, the largest of R, G and B minus the smallest. The hue of a
+ * pixel of low delta, a gray or a deep shadow, is mostly noise, so `delta_min` rejects them:
+ *
+ * - Below 15: within the noise of the sensor. At 0, every pure gray is selected, whatever the target.
+ * - 25 to 35: general purpose. Rejects grays, whites and deep shadows, and keeps muted colors.
+ * - 50 and more: vivid colors only, for noisy sensors or strong glare.
+ *
+ * @param target The hue to select, from 0 to 383.
+ * @param tolerance The largest distance from the target, inclusive, on the same scale. Hues wrap
+ * around, so a target of 0 also selects the reds just below 384.
+ * @param delta_min The smallest delta to select, inclusive, from 0 to 255. 30 by default.
+ * @returns A module that takes an `Rgb` stream and returns a `Binary` stream of the same size.
+ *
+ * @example
+ * const blue = HueFilter(256, 25)(rgb); // 240 degrees, give or take 23
+ * const vividRed = HueFilter(0, 16, 50)(rgb);
+ */
+@module('logic')
+export function HueFilter(target: UInt<9>, tolerance: uint8, delta_min: UInt<8> = 30) {
+  return function <const Width extends number, const Height extends number>(img: ImgStream<Width, Height, RgbT>) {
+    return PixelMap(Rgb, Binary, hueFilterRn(target, tolerance, delta_min))(img);
+  }
+}

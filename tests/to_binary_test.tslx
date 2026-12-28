@@ -1,0 +1,94 @@
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim } from "@streamlogic/jackrabbit/core";
+import { ToBinary } from "../src/conversions";
+import { newImgStream } from "../src/image";
+import { Rgb, RgbPxl, BinaryPxl, rgb } from "../src/pixel";
+
+// Thresholds an 8x2 RGB image at [0x80, 0x40, 0x20]: a pixel becomes 1 when each of its channels is at
+// least the threshold's channel.
+const WIDTH = 8;
+const HEIGHT = 2;
+const COUNT = WIDTH * HEIGHT;
+
+const PIXELS = [
+  rgb(0x80, 0x40, 0x20), rgb(0x7f, 0xff, 0xff), rgb(0xff, 0x3f, 0xff), rgb(0x80, 0x40, 0x1f),
+  rgb(0x00, 0x00, 0x00), rgb(0xff, 0xff, 0xff), rgb(0x90, 0x50, 0x20), rgb(0x80, 0x41, 0x21),
+];
+const EXPECTED = [1, 0, 0, 0, 0, 1, 1, 1];
+
+// The design under test: ToBinary between the ports of an RGB input and a binary output.
+@module('logic')
+function Threshold(
+  ivalid: IPort<bit>, iready: OPort<bit>, idata: IPort<RgbPxl>,
+  ovalid: OPort<bit>, oready: IPort<bit>, odata: OPort<BinaryPxl>
+) {
+  const threshold = rgb(0x80, 0x40, 0x20);
+  const input = newImgStream(WIDTH, HEIGHT, Rgb);
+  input.valid <- ivalid;
+  input.data <- idata;
+  iready <- input.ready;
+  const output = ToBinary(threshold)(input);
+  ovalid <- output.valid;
+  odata <- output.data;
+  output.ready <- oready;
+}
+
+// Offers the pixels in order, each held until it is accepted.
+@module('test')
+function Source(valid: OPort<bit>, ready: IPort<bit>, data: OPort<RgbPxl>) {
+  var next = 0;
+  valid.force(1);
+  data.force(PIXELS[0]);
+  monitor.capture([valid, ready], (v, r) => {
+    if (v && r) {
+      next += 1;
+    }
+    if (next < COUNT) {
+      valid.force(1);
+      data.force(PIXELS[next % WIDTH]);
+    } else {
+      valid.force(0);
+    }
+  });
+}
+
+// Takes the bits, with an irregular ready pattern, checking each against the expected one.
+@module('test')
+function Sink(valid: IPort<bit>, ready: OPort<bit>, data: IPort<BinaryPxl>) {
+  const pattern = [1, 1, 0, 1, 0, 0, 1, 1];
+  var received = 0;
+  var errors = 0;
+  monitor.capture([valid, ready, data], (v, r, d) => {
+    if (v && r) {
+      const x = Number(d[0]);
+      const expected = EXPECTED[received % WIDTH];
+      console.log(x);
+      if (x != expected) {
+        console.log(`ERROR: pixel ${received}: expected ${expected}, got ${x}`);
+        errors += 1;
+      }
+      received += 1;
+    }
+  });
+  for (var i = 0; i < 100 && received < COUNT; i++) {
+    ready.force(pattern[i % pattern.length]);
+    sleep(1);
+  }
+  console.log(received == COUNT && errors == 0 ? 'PASS' : `FAIL: received ${received} of ${COUNT}, ${errors} errors`);
+  endsim();
+}
+
+@module('test')
+function test_to_binary() {
+  var ivalid = signal<bit>();
+  var iready = signal<bit>();
+  var idata = signal<RgbPxl>();
+  var ovalid = signal<bit>();
+  var oready = signal<bit>();
+  var odata = signal<BinaryPxl>();
+  Source(ivalid, iready, idata);
+  Sink(ovalid, oready, odata);
+  Threshold(ivalid, iready, idata, ovalid, oready, odata);
+}
+
+test_to_binary();
+simulate(-1);

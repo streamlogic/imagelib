@@ -1,0 +1,190 @@
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim, vec } from "@streamlogic/jackrabbit/core";
+import { CFA, DemosaicHa } from "../src/conversions";
+import { newImgStream } from "../src/image";
+import { Gray, GrayPxl, RgbPxl } from "../src/pixel";
+
+// Demosaics a 12x10 raw image with each of the CFA patterns, with the Hamilton-Adams algorithm.
+// Green is estimated first at the red and blue pixels, along the direction where the image changes
+// least, then red and blue are interpolated from their differences with green. A pixel keeps the
+// color it was taken with. DemosaicHa uses the 'mirror' border in both of its passes, so the
+// pixels on the edges are checked too.
+const WIDTH = 12;
+const HEIGHT = 10;
+const COUNT = WIDTH * HEIGHT;
+
+// The raw image: irregular on the left, for edges in both directions and estimates out of range,
+// and diagonal ramps on the right, which change as much horizontally as vertically.
+function pixelAt(x: number, y: number): number {
+  return x < 6 ? (x * x + y * y * 17 + x * y * 23 + 11) % 256 : 40 * ((x + y) % 7);
+}
+
+// Outside of the image, the pixels mirror those inside, as kernelMapAxi's 'mirror' border
+// does: x = -1 is x = 1, so that the pattern of colors goes on.
+function mirror(v: number, size: number): number {
+  return v < 0 ? -v : v >= size ? 2 * (size - 1) - v : v;
+}
+
+function raw(x: number, y: number): number {
+  return pixelAt(mirror(x, WIDTH), mirror(y, HEIGHT));
+}
+
+// The color of a raw pixel: the pattern's letters are those of the top-left 2x2 pixels, row by row.
+function colorAt(cfa: CFA, x: number, y: number): string {
+  return cfa[(y & 1) * 2 + (x & 1)];
+}
+
+function clamp(value: number): number {
+  return Math.max(0, Math.min(255, value));
+}
+
+// Green at (x, y): the pixel itself if it is green, or else the average of the green pixels on both
+// sides, corrected by how the color of the pixel curves in that direction.
+function greenAt(cfa: CFA, x: number, y: number): number {
+  const at = (dx: number, dy: number) => raw(x + dx, y + dy);
+  const center = at(0, 0);
+  if (colorAt(cfa, x, y) == 'g') {
+    return center;
+  }
+  const curveH = 2 * center - at(-2, 0) - at(2, 0);
+  const curveV = 2 * center - at(0, -2) - at(0, 2);
+  const changeH = Math.abs(at(-1, 0) - at(1, 0)) + Math.abs(curveH);
+  const changeV = Math.abs(at(0, -1) - at(0, 1)) + Math.abs(curveV);
+  // In quarters.
+  const horz = 2 * (at(-1, 0) + at(1, 0)) + curveH;
+  const vert = 2 * (at(0, -1) + at(0, 1)) + curveV;
+  if (changeH < changeV) {
+    return clamp(Math.floor((horz + 2) / 4));
+  } else if (changeV < changeH) {
+    return clamp(Math.floor((vert + 2) / 4));
+  } else {
+    return clamp(Math.floor((horz + vert + 4) / 8));
+  }
+}
+
+// The RGB pixel expected at (x, y).
+function expectedAt(cfa: CFA, x: number, y: number): number[] {
+  const own = colorAt(cfa, x, y);
+  const green = greenAt(cfa, x, y);
+  return ['r', 'g', 'b'].map(color => {
+    if (color == own) {
+      return raw(x, y);
+    } else if (color == 'g') {
+      return green;
+    }
+    // Green plus the average difference with green of the neighbors of that color: two on a side
+    // each of a green pixel, or the four diagonal ones.
+    const neighbors = own != 'g' ? [[-1, -1], [1, -1], [-1, 1], [1, 1]] :
+      colorAt(cfa, x + 1, y) == color ? [[-1, 0], [1, 0]] : [[0, -1], [0, 1]];
+    const n = neighbors.length;
+    const difference = neighbors.reduce((sum, [i, j]) => sum + raw(x + i, y + j) - greenAt(cfa, x + i, y + j), 0);
+    return clamp(Math.floor((n * green + difference + n / 2) / n));
+  });
+}
+
+// The design under test: DemosaicHa between the ports of a raw input and an RGB output.
+@module('logic')
+function Demosaic(cfa: CFA) {
+  return function (
+    ivalid: IPort<bit>, iready: OPort<bit>, idata: IPort<GrayPxl>,
+    ovalid: OPort<bit>, odata: OPort<RgbPxl>
+  ) {
+    const input = newImgStream(WIDTH, HEIGHT, Gray);
+    input.valid <- ivalid;
+    input.data <- idata;
+    iready <- input.ready;
+    const output = DemosaicHa(cfa)(input);
+    ovalid <- output.valid;
+    odata <- output.data;
+    output.ready <- 1;
+  }
+}
+
+// Offers the raw pixels in order, each held until it is accepted.
+@module('test')
+function Source(valid: OPort<bit>, ready: IPort<bit>, data: OPort<GrayPxl>) {
+  const pixel = (k: number): GrayPxl => vec(uint8(raw(k % WIDTH, Math.floor(k / WIDTH))));
+  var next = 0;
+  valid.force(1);
+  data.force(pixel(0));
+  monitor.capture([valid, ready], (v, r) => {
+    if (v && r) {
+      next += 1;
+    }
+    if (next < COUNT) {
+      valid.force(1);
+      data.force(pixel(next));
+    } else {
+      valid.force(0);
+    }
+  });
+}
+
+// The patterns that are done, and those that passed: the last one done ends the simulation.
+var done = 0;
+var passed = 0;
+
+// Checks each pixel against the expected one.
+@module('test')
+function Sink(cfa: CFA, valid: IPort<bit>, data: IPort<RgbPxl>) {
+  var received = 0;
+  var errors = 0;
+  monitor.capture([valid, data], (v, d) => {
+    if (v) {
+      const x = received % WIDTH;
+      const y = Math.floor(received / WIDTH);
+      const got = [Number(d[0]), Number(d[1]), Number(d[2])];
+      const expected = expectedAt(cfa, x, y);
+      // Written so that a channel without a value (NaN) is an error.
+      if (!got.every((c, i) => c == expected[i])) {
+        console.log(`ERROR: ${cfa}: (${x}, ${y}), a ${colorAt(cfa, x, y)} pixel: expected ${expected}, got ${got}`);
+        errors += 1;
+      }
+      received += 1;
+    }
+  });
+  sleep(4 * COUNT);
+  console.log(`${cfa}: received ${received} of ${COUNT}, ${errors} errors`);
+  if (received == COUNT && errors == 0) {
+    passed += 1;
+  }
+  done += 1;
+  if (done == 4) {
+    console.log(passed == 4 ? 'PASS' : `FAIL: ${passed} of 4 patterns passed`);
+    endsim();
+  }
+}
+
+@module('test')
+function test_demosaic_ha() {
+  var ivalid = signal<bit>();
+  var idata = signal<GrayPxl>();
+  // All of the designs take the same raw image, at the same time.
+  var iready = signal<bit>();
+  var iready1 = signal<bit>();
+  var iready2 = signal<bit>();
+  var iready3 = signal<bit>();
+  Source(ivalid, iready, idata);
+
+  var valid0 = signal<bit>();
+  var data0 = signal<RgbPxl>();
+  Demosaic('rggb')(ivalid, iready, idata, valid0, data0);
+  Sink('rggb', valid0, data0);
+
+  var valid1 = signal<bit>();
+  var data1 = signal<RgbPxl>();
+  Demosaic('bggr')(ivalid, iready1, idata, valid1, data1);
+  Sink('bggr', valid1, data1);
+
+  var valid2 = signal<bit>();
+  var data2 = signal<RgbPxl>();
+  Demosaic('grbg')(ivalid, iready2, idata, valid2, data2);
+  Sink('grbg', valid2, data2);
+
+  var valid3 = signal<bit>();
+  var data3 = signal<RgbPxl>();
+  Demosaic('gbrg')(ivalid, iready3, idata, valid3, data3);
+  Sink('gbrg', valid3, data3);
+}
+
+test_demosaic_ha();
+simulate(-1);

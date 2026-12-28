@@ -1,0 +1,518 @@
+import { pipeline } from '@streamlogic/jackrabbit/core/hls';
+import { Bank, Matrix, Vector } from '@streamlogic/jackrabbit/core';
+import { UnitAxi } from '@streamlogic/jackrabbit/core/transactional';
+import { StreamIn, StreamOut, signal, blockram, bank, value, Callable, asFunction, asLogic } from '@streamlogic/jackrabbit/core';
+import { AnyPxlType, PxlValueType } from './pixel';
+import { ImgStream, newImgStream } from './image';
+
+export interface Resolution {
+  width: uint16;
+  height: uint16;
+}
+
+export interface PxlLoc {
+  x: uint16;
+  y: uint16;
+  offset: uint24;
+}
+
+@module('hls')
+export function pixelMapFn<T, U>(res: Resolution, map: Callable<[T, PxlLoc], U>) {
+  const fn = asFunction(map);
+  return function (idata: StreamIn<T>, odata: StreamOut<U>) {
+    var x: uint16 = res.width-1;
+    var y: uint16 = res.height-1;
+    var offset: uint24 = 0;
+    while (true) {
+      pipeline();
+      const xend: bit = x == res.width-1;
+      const yend: bit = y == res.height-1;
+      x = xend ? 0 : x + 1;
+      y = yend && xend ? 0 : xend ? y + 1 : y;
+      offset = yend && xend ? 0 : offset + 1;
+      const loc: PxlLoc = { x, y, offset };
+      const pixel = idata.read();
+      const outPixel = fn(pixel, loc);
+      odata.write(outPixel);
+    }
+  }
+}
+
+@module('logic')
+export function PixelMap<const T extends AnyPxlType, const U extends AnyPxlType>(
+  itype: T,
+  otype: U,
+  map: Callable<[PxlValueType<T>, PxlLoc], PxlValueType<U>>
+) {
+    return function <const Width extends number, const Height extends number>(img: ImgStream<Width, Height, T>) {
+    const mod = asLogic(pixelMapFn({ width: img.width, height: img.height }, map));
+    const output = newImgStream(img.width, img.height, otype);
+    mod(img.reader(), output.writer());
+    return output;
+  }
+}
+
+@module('logic')
+export function kernelReduceAxi<const XRES extends number, const YRES extends number,const H extends number, const W extends number, T, U>(
+  res: {width: XRES, height: YRES}, rows: H, cols: W, reduce: Callable<[Matrix<H, W, T>], U>
+) {
+  if (rows < 2) {
+    throw new Error("rows must be at least 2");
+  }
+  return function (idata: UnitAxi.R<T>, odata: UnitAxi.W<U>) {
+    const n_v_buf = rows-1;
+    const n_h_buf = cols-1;
+    const windows = UnitAxi.create<Matrix<H, W, T>>();
+
+    var linebuf = bank(n_v_buf, _ => blockram<T>(res.width));
+    var lineout = bank(n_v_buf, _ => signal<T>());
+    var window = bank(rows, _ => bank(cols, _ => signal<T>()));
+
+    // stage 1 signals
+    var stage1_commit = signal<bit>();
+    var x = signal<UInt<clog2<XRES>>>(0);
+    var din = signal<T>();
+    var lastx = signal<bit>();
+
+    // stage 2 signals
+    var stage2_rdy = signal<bit>();
+    var stage2_commit = signal<bit>();
+    var x2 = signal<UInt<clog2<XRES>>>();
+    var lastx2 = signal<bit>();
+    var dvalid = signal<bit>(0);
+
+    // stage 3 signals
+    var stage3_rdy = signal<bit>();
+    var stage3_commit = signal<bit>();
+    var lastx3 = signal<bit>();
+    var wvalid = signal<bit>(0);
+    var wx = signal<UInt<clog2<W>>>(0);
+    var wy = signal<UInt<clog2<H>>>(0);
+    var lastwx = signal<bit>();
+    var lastwy = signal<bit>();
+
+    //////// stage 1
+
+    idata.ready <- stage2_rdy;
+    stage1_commit <- stage2_rdy & idata.valid;
+
+    lastx <- x == res.width-1;
+
+    x <<- 0 if stage1_commit & lastx;
+    x <<- x + 1 if stage1_commit;
+
+    //// stage 1 outputs
+
+    for (var j = 0; j < n_v_buf; j++) {
+      lineout[j] <<- linebuf[j].read(x) if stage1_commit;
+    }
+
+    x2 <<- x if stage1_commit;
+    lastx2 <<- lastx if stage1_commit;
+
+    din <<- idata.data if stage1_commit;
+    dvalid <<- stage1_commit if stage2_rdy;
+
+    //////// stage 2
+
+    stage2_rdy <- stage3_rdy | ~dvalid;
+    stage2_commit <- dvalid & stage3_rdy;
+
+    for (var j = 1; j < n_v_buf; j++) {
+      linebuf[j-1].write(x2, lineout[j], stage2_commit);
+    }
+    linebuf[n_v_buf-1].write(x2, din, stage2_commit);
+
+    //// stage 2 outputs
+
+    // shift window horizontally
+    for (var j = 0; j < rows; j++) {
+      for (var i = 1; i < cols; i++) {
+        window[j][i-1] <<- window[j][i] if stage2_commit;
+      }
+    }
+
+    // load right-most column
+    for (var j = 0; j < n_v_buf; j++) {
+      window[j][cols-1] <<- lineout[j] if stage2_commit;
+    }
+    window[rows-1][cols-1] <<- din if stage2_commit;
+
+    lastx3 <<- lastx2 if stage2_commit;
+    wvalid <<- stage2_commit if stage3_rdy;
+
+    //////// stage 3
+
+    stage3_rdy <- windows.reader.ready | ~(wvalid & lastwx & lastwy);
+    stage3_commit <- wvalid & stage3_rdy;
+
+    lastwx <- wx == cols-1;
+    lastwy <- wy == rows-1;
+
+    wx <<- 0 if stage3_commit & lastwx;
+    wx <<- wx + 1 if stage3_commit;
+    wy <<- 0 if stage3_commit & lastx3 & lastwy;
+    wy <<- wy + 1 if stage3_commit & lastx3;
+
+    asLogic(reduce)(windows.reader, odata);
+
+    windows.writer.valid <- wvalid & lastwx & lastwy;
+    windows.writer.data <- value(window);
+
+  }
+}
+
+
+@module('logic')
+export function KernelReduce<const H extends number, const W extends number, const T extends AnyPxlType, const U extends AnyPxlType>(
+  itype: T,
+  otype: U,
+  rows: H,
+  cols: W,
+  map: Callable<[Matrix<H, W, PxlValueType<T>>], PxlValueType<U>>
+) {
+    return function <const Width extends number, const Height extends number>(img: ImgStream<Width, Height, T>) {
+    const mod = kernelReduceAxi({ width: img.width, height: img.height }, rows, cols , map);
+    // One pixel for each tile.
+    const output = newImgStream(img.width / cols, img.height / rows, otype);
+    mod(img.reader(), output.writer());
+    return output;
+  }
+}
+
+export type BorderFn = 'repeat' | 'zero' | 'mirror';
+
+@module('logic')
+export function kernelMapAxi<const XRES extends number, const YRES extends number,const H extends number, const W extends number, T, U>(
+  res: {width: XRES, height: YRES}, rows: H, cols: W, map: Callable<[Matrix<H, W, T>], U>, borderFn: BorderFn = 'zero'
+) {
+  type XCounter = UInt<clog2<add<XRES,W>>>;
+  type YCounter = UInt<clog2<add<YRES,H>>>;
+  if (rows < 2) {
+    throw new Error("rows must be at least 2");
+  }
+  if (borderFn === 'mirror' && (rows % 2 === 0 || cols % 2 === 0)) {
+    throw new Error("mirror border requires odd rows and cols");
+  }
+  return function (idata: UnitAxi.R<T>, odata: UnitAxi.W<U>) {
+    const margin_x = Math.floor(cols / 2);
+    const margin_y = Math.floor(rows / 2);
+    const n_v_buf = rows-1;
+    const n_h_buf = cols-1;
+    const windows = UnitAxi.create<Matrix<H, W, T>>();
+
+    var zero = signal<T>();
+    var linebuf = bank(n_v_buf, _ => blockram<T>(res.width));
+    var lineout = bank(n_v_buf, _ => signal<T>());
+    var window = bank(rows, _ => bank(cols, _ => signal<T>()));
+
+    // stage 1 signals
+    var stage1_commit = signal<bit>();
+    var x = signal<XCounter>(0);
+    var x_over = signal<XCounter>();
+    var y = signal<YCounter>(0);
+    var y_over = signal<YCounter>();
+    var din = signal<T>();
+    var lastx = signal<bit>();
+    var lasty = signal<bit>();
+    var yload = signal<bit>();
+    var xload = signal<bit>();
+    var yunload = signal<bit>();
+    var xunload = signal<bit>();
+
+    // stage 2 signals
+    var stage2_rdy = signal<bit>();
+    var stage2_commit = signal<bit>();
+    var x2 = signal<XCounter>();
+    var dvalid = signal<bit>(0);
+    var first_row2 = signal<bit>();
+    var first_row_out2 = signal<bit>();
+    var first_col2 = signal<bit>();
+    var rep_x2 = signal<bit>();
+    var rep_y2 = signal<bit>();
+    var xload2 = signal<bit>();
+    var yload2 = signal<bit>();
+    var yunload2 = signal<bit>();
+    var xunload2 = signal<bit>();
+    var unload_x2 = signal<UInt<clog2<W>>>();
+    var unload_y2 = signal<UInt<clog2<H>>>();
+    var buf_column_in = bank(rows, _ => signal<T>());
+    var win_column_in = bank(rows, _ => signal<T>());
+    var border_column_in = bank(rows, _ => signal<T>());
+    var unload_row_tap = signal<T>();
+    var unload_win_tap = bank(rows, _ => signal<T>());
+
+    // stage 3 signals
+    var stage3_rdy = signal<bit>();
+    var wvalid = signal<bit>(0);
+    var xload3 = signal<bit>();
+    var yload3 = signal<bit>();
+
+    zero <- 0;
+
+    //////// stage 1
+
+    idata.ready <- stage2_rdy & ~(xunload | yunload);
+    stage1_commit <- stage2_rdy & (idata.valid | xunload | yunload);
+
+    xload <- x < margin_x ? 1 : 0;
+    yload <- y < margin_y ? 1 : 0;
+    xunload <- x >= res.width ? 1 : 0;
+    yunload <- y >= res.height ? 1 : 0;
+
+    lastx <- x == res.width+margin_x-1;
+    lasty <- y == res.height+margin_y-1;
+
+    x <<- 0 if stage1_commit & lastx;
+    x <<- x + 1 if stage1_commit;
+    y <<- 0 if stage1_commit & lastx & lasty;
+    y <<- y + 1 if stage1_commit & lastx;
+
+    x_over <- x - res.width;
+    y_over <- y - res.height;
+
+    //// stage 1 outputs
+
+    for (var j = 0; j < n_v_buf; j++) {
+      lineout[j] <<- linebuf[j].read(x) if stage1_commit;
+    }
+
+    x2 <<- x if stage1_commit;
+    xload2 <<- xload if stage1_commit;
+    yload2 <<- yload if stage1_commit;
+    yunload2 <<- yunload if stage1_commit;
+    xunload2 <<- xunload if stage1_commit;
+    unload_x2 <<- x_over.slice<UInt<clog2<W>>>(0) if stage1_commit;
+    unload_y2 <<- y_over.slice<UInt<clog2<H>>>(0) if stage1_commit;
+    first_row2 <<- y == 0 if stage1_commit;
+    first_row_out2 <<- y == margin_y if stage1_commit;
+    first_col2 <<- x == 0 if stage1_commit;
+    rep_x2 <<- x <= margin_x if stage1_commit;
+    rep_y2 <<- y <= margin_y if stage1_commit;
+
+    din <<- idata.data if stage1_commit & ~xunload & ~yunload;
+    din <<- 0 if stage1_commit
+
+    dvalid <<- stage1_commit if stage2_rdy;
+
+    //////// stage 2
+
+    stage2_rdy <- stage3_rdy | ~dvalid;
+    stage2_commit <- dvalid & stage3_rdy;
+
+    if (borderFn === 'mirror') {
+      for (var j = 0; j < n_v_buf-1; j++) {
+        if (j == 1) {
+          buf_column_in[j] <- rep_y2 && !first_row_out2 ? din : lineout[j+1];
+        } else if (j > 1 && j < margin_y) {
+          buf_column_in[j] <- rep_y2 && !first_row_out2 ? lineout[j-1] : lineout[j+1];
+        } else {
+          buf_column_in[j] <- lineout[j+1];
+        }
+      }
+      for (var j = 0; j < margin_y; j++) {
+        // j+1 lines away from center, which due to shifting is 2*(j+1)
+        unload_row_tap <- lineout[rows-1-2*(j+1)] if unload_y2 == j;
+      }
+      buf_column_in[n_v_buf-1] <- yunload2 ? unload_row_tap : din;
+    } else {
+      for (var j = 0; j < n_v_buf-1; j++) {
+        buf_column_in[j] <- first_row2 ? (borderFn == 'zero' ? 0 : din) : lineout[j+1];
+      }
+      buf_column_in[n_v_buf-1] <- yunload2 ? (borderFn == 'zero' ? zero : lineout[n_v_buf-1]) : din;
+    }
+
+    if (borderFn === 'mirror') {
+      for (var j = 0; j < rows; j++) {
+        for (var i = 0; i < margin_x; i++) {
+          // i+1 columns away from center, which due to shifting is 2*(i+1)
+          unload_win_tap[j] <- window[j][cols-2*(i+1)] if unload_x2 == i;
+        }
+      }
+    }
+
+    win_column_in[0] <- (borderFn === 'mirror' && xunload2) ? unload_win_tap[0] : (first_row_out2 && borderFn == 'mirror') ? din : lineout[0];
+    for (var j = 1; j < rows; j++) {
+      win_column_in[j] <- (borderFn === 'mirror' && xunload2) ? unload_win_tap[j] : buf_column_in[j-1];
+    }
+
+    for (var j = 0; j < n_v_buf; j++) {
+      linebuf[j].write(x2, buf_column_in[j], stage2_commit & ~xunload2);
+    }
+
+    //// stage 2 outputs
+
+    // shift window horizontally
+    for (var j = 0; j < rows; j++) {
+      if (borderFn == 'mirror') {
+        for (var i = 1; i < cols; i++) {
+          if (i == 1) {
+            window[j][i-1] <<- win_column_in[j] if rep_x2 && stage2_commit;
+            window[j][i-1] <<- window[j][i] if stage2_commit;
+          } else if (i > 1 && i <= margin_x) {
+            window[j][i-1] <<- window[j][i-2] if rep_x2 && stage2_commit;
+            window[j][i-1] <<- window[j][i] if stage2_commit;
+          } else {
+            window[j][i-1] <<- window[j][i] if stage2_commit;
+          }
+        }
+      } else {
+        border_column_in[j] <- (borderFn == 'zero') ? 0 : win_column_in[j];
+        for (var i = 1; i < cols; i++) {
+          window[j][i-1] <<- (first_col2 ? border_column_in[j] : window[j][i]) if stage2_commit;
+        }
+      }
+    }
+
+    // load right-most column
+    for (var j = 0; j < rows; j++) {
+      if (borderFn == 'mirror') {
+        window[j][cols-1] <<- win_column_in[j] if stage2_commit;
+      } else if (borderFn === 'repeat') {
+        window[j][cols-1] <<- win_column_in[j] if stage2_commit & ~xunload2;
+      } else {
+        window[j][cols-1] <<- (xunload2 ? zero : win_column_in[j]) if stage2_commit;
+      }
+    }
+
+    xload3 <<- xload2 if stage2_commit;
+    yload3 <<- yload2 if stage2_commit;
+    wvalid <<- stage2_commit if stage3_rdy;
+
+    //////// stage 3
+
+    stage3_rdy <- windows.reader.ready | ~windows.writer.valid;
+
+    asLogic(map)(windows.reader, odata);
+
+    windows.writer.valid <- wvalid & ~xload3 & ~yload3;
+    windows.writer.data <- value(window);
+  }
+}
+
+@module('logic')
+function horzTileMapAxi<const XRES extends number, const YRES extends number, const W extends number, T, U>(
+  res: {width: XRES, height: YRES}, cols: W, map: Callable<[Vector<W, T>], Vector<W, U>>
+) {
+  if (cols < 2) {
+    throw new Error("cols must be at least 2");
+  }
+  return function (idata: UnitAxi.R<T>, odata: UnitAxi.W<U>) {
+    const n_h_buf = cols-1;
+    const windows = UnitAxi.create<Vector<W, T>>();
+
+    var window = bank(cols, _ => signal<T>());
+    var window_out = bank(cols,  _ => signal<U>());
+    var window_out_en = signal<bit>();
+    var window_out_shift = signal<bit>();
+    var window_out_valid = signal<UInt<W>>(0);
+
+    // stage 1 signals
+    var stage1_commit = signal<bit>();
+    var x = signal<UInt<clog2<XRES>>>(0);
+    var din = signal<T>();
+    var lastx = signal<bit>();
+
+    // stage 2 signals
+    var stage2_rdy = signal<bit>();
+    var stage2_commit = signal<bit>();
+    var x2 = signal<UInt<clog2<XRES>>>();
+    var lastx2 = signal<bit>();
+    var dvalid = signal<bit>(0);
+
+    // stage 3 signals
+    var stage3_rdy = signal<bit>();
+    var stage3_commit = signal<bit>();
+    var lastx3 = signal<bit>();
+    var wvalid = signal<bit>(0);
+    var wx = signal<UInt<clog2<W>>>(0);
+    var lastwx = signal<bit>();
+
+    //////// stage 1
+
+    idata.ready <- stage2_rdy;
+    stage1_commit <- stage2_rdy & idata.valid;
+
+    lastx <- x == res.width-1;
+
+    x <<- 0 if stage1_commit & lastx;
+    x <<- x + 1 if stage1_commit;
+
+    //// stage 1 outputs
+
+    x2 <<- x if stage1_commit;
+    lastx2 <<- lastx if stage1_commit;
+
+    din <<- idata.data if stage1_commit;
+    dvalid <<- stage1_commit if stage2_rdy;
+
+    //////// stage 2
+
+    stage2_rdy <- stage3_rdy | ~dvalid;
+    stage2_commit <- dvalid & stage3_rdy;
+    //// stage 2 outputs
+
+    // shift window horizontally
+    for (var i = 1; i < cols; i++) {
+      window[i-1] <<- window[i] if stage2_commit;
+    }
+
+    // load right-most column
+    window[cols-1] <<- din if stage2_commit;
+
+    lastx3 <<- lastx2 if stage2_commit;
+    wvalid <<- stage2_commit if stage3_rdy;
+
+    //////// stage 3
+
+    stage3_rdy <- windows.reader.ready | ~(wvalid & lastwx);
+    stage3_commit <- wvalid & stage3_rdy;
+
+    lastwx <- wx == cols-1;
+
+    wx <<- 0 if stage3_commit & lastwx;
+    wx <<- wx + 1 if stage3_commit;
+
+    const windows_out = UnitAxi.create<Vector<W, U>>()
+    asLogic(map)(windows.reader, windows_out.writer);
+
+    windows.writer.valid <- wvalid & lastwx;
+    windows.writer.data <- value(window);
+
+    // The next tile loads when the last one is gone, or as its last pixel is taken.
+    var out_free = signal<bit>();
+    out_free <- ~window_out_valid.bit(0) | (odata.ready & ~window_out_valid.bit(1));
+    windows_out.reader.ready <- out_free;
+    window_out_en <- windows_out.reader.valid & out_free;
+    window_out_shift <- window_out_valid.bit(0) & odata.ready;
+
+    for (var i = 0; i < cols; i++) {
+      window_out[i] <<- windows_out.reader.data[i] if window_out_en;
+    }
+
+    for (var i = 1; i < cols; i++) {
+      window_out[i-1] <<- window_out[i] if window_out_shift;
+    }
+
+    window_out_valid <<- uint<W>(-1) if window_out_en;
+    window_out_valid <<- window_out_valid >> 1 if window_out_shift;
+
+    odata.valid <- window_out_valid.bit(0);
+    odata.data <- window_out[0];
+  }
+}
+
+@module('logic')
+export function HorzTileMap<const W extends number, const T extends AnyPxlType, const U extends AnyPxlType>(
+  itype: T,
+  otype: U,
+  cols: W,
+  map: Callable<[Vector<W, PxlValueType<T>>], Vector<W, PxlValueType<U>>>
+) {
+    return function <const Width extends number, const Height extends number>(img: ImgStream<Width, Height, T>) {
+    const mod = horzTileMapAxi({ width: img.width, height: img.height }, cols , map);
+    const output = newImgStream(img.width, img.height, otype);
+    mod(img.reader(), output.writer());
+    return output;
+  }
+}

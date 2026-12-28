@@ -1,0 +1,74 @@
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim } from "@streamlogic/jackrabbit/core";
+import { ZipSidedDeskew } from "../src/fifolib"
+import { UnitAxi } from "@streamlogic/jackrabbit/core/transactional";
+
+@module('test')
+function Stimulus(ready1: IPort<bit>, valid1: OPort<bit>, data1: OPort<uint8>, ready2: IPort<bit>, valid2: OPort<bit>, data2: OPort<uint8>) {
+  const data: uint8[] = [56, 91, 55, 13, 11, 38, 23, 96];
+  var pos1 = 0;
+  var pos2 = 0;
+  valid1.force(0);
+  valid2.force(0);
+  sleep(10);
+  valid1.force(1);
+  data1.force(data[pos1]);
+  pos1 += 1;
+  sleep(1);
+  data1.force(data[pos1]);
+  pos1 += 1;
+  valid2.force(1);
+  data2.force(data[pos2]);
+  pos2 += 1;
+  sleep(1);
+  data1.force(data[pos1]);
+  pos1 += 1;
+  data2.force(data[pos2]);
+  pos2 += 1;
+  sleep(1);
+  data1.force(data[pos1]);
+  pos1 += 1;
+  valid2.force(0);
+  sleep(1);
+  valid1.force(0);
+  sleep(3);
+  while (pos1 < data.length) {
+    valid1.force(1);
+    data1.force(data[pos1]);
+    pos1 += 1;
+    sleep(1);
+  }
+  valid1.force(0);
+  while (pos2 < data.length) {
+    valid2.force(1);
+    data2.force(data[pos2]);
+    pos2 += 1;
+    sleep(1);
+  }
+  valid2.force(0);
+  sleep(10);
+  endsim();
+}
+
+@module('test')
+function Monitor(ready: OPort<bit>, valid: IPort<bit>, data: IPort<uint16>) {
+  ready.force(1);
+  monitor.capture([valid, data], (valid, data) => {
+    if (valid) {
+      var x = data as number;
+      console.log(x.toString(16));
+    }
+  });
+}
+
+@module('test')
+function test_deskew_fifo() {
+  var data0 = UnitAxi.create<uint8>();
+  var data1 = UnitAxi.create<uint8>();
+  var output = UnitAxi.create<uint16>();
+  Stimulus(data0.writer.ready, data0.writer.valid, data0.writer.data, data1.writer.ready, data1.writer.valid, data1.writer.data);
+  Monitor(output.reader.ready, output.reader.valid, output.reader.data);
+  ZipSidedDeskew(typeOf<uint8>(), typeOf<uint8>(), 'Right', 32)(data0.reader, data1.reader, output.writer);
+}
+
+test_deskew_fifo();
+simulate(-1)

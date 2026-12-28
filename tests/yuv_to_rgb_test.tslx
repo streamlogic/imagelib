@@ -1,0 +1,121 @@
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim } from "@streamlogic/jackrabbit/core";
+import { ToRgb } from "../src/conversions";
+import { newImgStream } from "../src/image";
+import { Yuv, YuvPxl, RgbPxl, yuv } from "../src/pixel";
+
+// Converts a 16x17 YUV image to RGB. The first 16 rows are the 256 grays (u = v = 128), which
+// must come out exactly: r = g = b = y. The last row is colors, which the rounded coefficients
+// may put up to TOLERANCE from the exact conversion, in each channel.
+const WIDTH = 16;
+const HEIGHT = 17;
+const COUNT = WIDTH * HEIGHT;
+const GRAYS = 256;
+const TOLERANCE = 2;
+
+const COLORS = [
+  // red, green, blue, yellow, cyan, magenta
+  [76, 85, 255], [150, 44, 21], [29, 255, 107], [226, 0, 149], [179, 171, 0], [105, 212, 235],
+  // the corners, where channels clamp at 0 and at 255
+  [0, 0, 0], [0, 0, 255], [0, 255, 0], [0, 255, 255],
+  [255, 0, 0], [255, 0, 255], [255, 255, 0], [255, 255, 255],
+  // muted colors, where none does
+  [120, 100, 150], [90, 140, 110],
+];
+
+function input(k: number): number[] {
+  return k < GRAYS ? [k, 128, 128] : COLORS[k - GRAYS];
+}
+
+// The exact conversion, rounded and clamped.
+function exact(pxl: number[]): number[] {
+  const y = pxl[0];
+  const u = pxl[1];
+  const v = pxl[2];
+  return [
+    y + 1.402 * (v - 128),
+    y - 0.34414 * (u - 128) - 0.71414 * (v - 128),
+    y + 1.772 * (u - 128),
+  ].map(x => Math.max(0, Math.min(255, Math.round(x))));
+}
+
+// The design under test: ToRgb between the ports of a YUV input and an RGB output.
+@module('logic')
+function YuvToRgb(
+  ivalid: IPort<bit>, iready: OPort<bit>, idata: IPort<YuvPxl>,
+  ovalid: OPort<bit>, oready: IPort<bit>, odata: OPort<RgbPxl>
+) {
+  const input = newImgStream(WIDTH, HEIGHT, Yuv);
+  input.valid <- ivalid;
+  input.data <- idata;
+  iready <- input.ready;
+  const output = ToRgb()(input);
+  ovalid <- output.valid;
+  odata <- output.data;
+  output.ready <- oready;
+}
+
+// Offers the pixels in order, each held until it is accepted.
+@module('test')
+function Source(valid: OPort<bit>, ready: IPort<bit>, data: OPort<YuvPxl>) {
+  const pixel = (k: number) => {
+    const [y, u, v] = input(k);
+    return yuv(uint8(y), uint8(u), uint8(v));
+  };
+  var next = 0;
+  valid.force(1);
+  data.force(pixel(0));
+  monitor.capture([valid, ready], (v, r) => {
+    if (v && r) {
+      next += 1;
+    }
+    if (next < COUNT) {
+      valid.force(1);
+      data.force(pixel(next));
+    } else {
+      valid.force(0);
+    }
+  });
+}
+
+// Takes the pixels, with an irregular ready pattern, checking each against the exact conversion.
+@module('test')
+function Sink(valid: IPort<bit>, ready: OPort<bit>, data: IPort<RgbPxl>) {
+  const pattern = [1, 1, 0, 1, 0, 0, 1, 1];
+  var received = 0;
+  var errors = 0;
+  monitor.capture([valid, ready, data], (v, r, d) => {
+    if (v && r) {
+      const got = [Number(d[0]), Number(d[1]), Number(d[2])];
+      const expected = exact(input(received));
+      const tolerance = received < GRAYS ? 0 : TOLERANCE;
+      // Written so that a channel without a value (NaN) is an error.
+      if (!got.every((x, i) => Math.abs(x - expected[i]) <= tolerance)) {
+        console.log(`ERROR: yuv ${input(received)}: expected ${expected}, got ${got}`);
+        errors += 1;
+      }
+      received += 1;
+    }
+  });
+  for (var i = 0; i < 4 * COUNT && received < COUNT; i++) {
+    ready.force(pattern[i % pattern.length]);
+    sleep(1);
+  }
+  console.log(received == COUNT && errors == 0 ? 'PASS' : `FAIL: received ${received} of ${COUNT}, ${errors} errors`);
+  endsim();
+}
+
+@module('test')
+function test_yuv_to_rgb() {
+  var ivalid = signal<bit>();
+  var iready = signal<bit>();
+  var idata = signal<YuvPxl>();
+  var ovalid = signal<bit>();
+  var oready = signal<bit>();
+  var odata = signal<RgbPxl>();
+  Source(ivalid, iready, idata);
+  Sink(ovalid, oready, odata);
+  YuvToRgb(ivalid, iready, idata, ovalid, oready, odata);
+}
+
+test_yuv_to_rgb();
+simulate(-1);

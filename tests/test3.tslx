@@ -1,0 +1,94 @@
+import * as fs from "fs";
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim, vec } from "@streamlogic/jackrabbit/core";
+import { Demo3 } from "../src/demo";
+import { GrayPxl, RgbPxl } from "../src/pixel";
+import sharp from "sharp";
+
+async function readImage(filename: string) {
+  const img = sharp(filename)
+  const { info, data } = await img.raw().toBuffer({ resolveWithObject: true });
+  //console.log(info);
+  const { width, height, channels } = info;
+  return { data, width, height, channels };
+}
+
+@module('test')
+async function Sensor(vsync: OPort<bit>, hsync: OPort<bit>, de: OPort<bit>, pixel: OPort<GrayPxl>) {
+  // Test image has alpha channel, so we need to skip it when reading pixel values
+  const { data, width, height, channels } = await readImage("bayer-tiny.tiff");
+  vsync.force(0);
+  hsync.force(0);
+  de.force(0);
+  sleep(10);
+
+  // one dummy end-of-frame needed b/c camera module discards the first frame
+  vsync.force(1);
+  sleep(1);
+  vsync.force(0);
+
+  // test frame
+  sleep(10);
+  vsync.force(1);
+  sleep(1);
+
+  var pos = 0;
+  for (var y = 0; y < height; y++) {
+    hsync.force(1);
+    sleep(1);
+    de.force(1);
+    for (var x = 0; x < width; x++) {
+      var value = data[pos];
+      pixel.force(vec(uint8(value)));
+      sleep(1);
+      pos += channels;
+    }
+    de.force(0);
+    sleep(1);
+    hsync.force(0);
+    sleep(1);
+  }
+  vsync.force(0);
+  sleep(10);
+}
+
+@module('test')
+function Writer(disp_de: IPort<bit>, disp_last: IPort<bit>, disp_pixel: IPort<RgbPxl>) {
+  const data: uint8[] = [];
+  monitor.capture([disp_de, disp_pixel, disp_last], (de, pixel, last) => {
+    if (de) {
+      data.push(pixel[0], pixel[1], pixel[2]);
+    }
+    if (de && last) {
+      const buffer = Uint8Array.from(data);
+      sharp(buffer, {
+        raw: {
+          width: 40,
+          height: 30,
+          channels: 3
+        }
+      }).toFile('test3.png');
+    }
+  });
+}
+
+@module('test')
+function top_sim() {
+  var vsync = signal<bit>();
+  var hsync = signal<bit>();
+  var de = signal<bit>();
+  var pixel = signal<GrayPxl>();
+  var disp_de = signal<bit>();
+  var disp_last = signal<bit>();
+  var disp_pixel = signal<RgbPxl>();
+  var eof = signal<bit>();
+
+  Sensor(vsync, hsync, de, pixel);
+  Demo3(40, 30, 'bggr')(vsync, hsync, de, pixel, disp_de, disp_last, disp_pixel);
+  Writer(disp_de, disp_last, disp_pixel);
+
+  eof <<- disp_last & disp_de;
+  monitor.watch(eof, () => endsim());
+}
+
+top_sim();
+simulate(-1);

@@ -1,0 +1,623 @@
+import {
+  signal, bank, blockram, IPort, OPort,
+  STATE, UNTIL, nextCycle, dfa,
+} from '@streamlogic/jackrabbit/core';
+import { UnitAxi, UnitBusy, UnitWait } from '@streamlogic/jackrabbit/core/transactional';
+
+@module('logic')
+@spec({ })
+export function FifoSync(
+  idata: UnitBusy.R<uint32>,
+  odata: UnitWait.W<uint32>
+) {
+  var mem = blockram<uint32>(8192);
+  var r_ptr = signal<uint32>(0);
+  var w_ptr = signal<uint32>(0);
+  var fifo_out = signal<uint32>();
+  var fifo_empty = signal<bit>();
+  var full = signal<bit>();
+
+  var empty_or_full = signal<bit>();
+  var wrapped = signal<bit>();
+
+  // Trick to distingish full from empty
+  empty_or_full <- (w_ptr & 0x1fff) == (r_ptr & 0x1fff);
+  wrapped <- r_ptr.bit(13) != w_ptr.bit(13);
+
+  full <- empty_or_full & wrapped;
+  fifo_empty <- empty_or_full & ~wrapped;
+
+  w_ptr <<- w_ptr + 1 if idata.request & ~full;
+  r_ptr <<- r_ptr + 1 if odata.ack & ~fifo_empty;
+
+  mem[w_ptr & 0x1fff] <<- idata.data if idata.request & ~full;
+  fifo_out <<- mem.read(r_ptr & 0x1fff);
+
+  // Outputs
+  idata.busy <- full;
+  odata.data <- fifo_out;
+  odata.wait <- fifo_empty
+}
+
+
+@module('logic')
+@spec({
+  methods: [{
+    request: w_en,
+    data: w_data,
+    accept: !full
+  }, {
+    request: r_en,
+    output: r_data,
+    accept: !empty
+  }]
+})
+export function FifoFWFT<T>(
+  w_en: IPort<bit>, w_data: IPort<T>, full: OPort<bit>,
+  r_en: IPort<bit>, r_data: OPort<T>, empty: OPort<bit>
+) {
+  var mem = blockram<T>(8192);
+  var r_ptr = signal<uint32>(0);
+  var w_ptr = signal<uint32>(0);
+  var fifo_out = signal<T>();
+  var fifo_empty = signal<bit>();
+  var fifo_rd = signal<bit>();
+
+  var empty_or_full = signal<bit>();
+  var wrapped = signal<bit>();
+
+  // Trick to distingish full from empty
+  empty_or_full <- (w_ptr & 0x1fff) == (r_ptr & 0x1fff);
+  wrapped <- r_ptr.bit(13) != w_ptr.bit(13);
+
+  full <- empty_or_full & wrapped;
+  fifo_empty <- empty_or_full & ~wrapped;
+
+  w_ptr.next.is(w_ptr + 1, when => w_en & ~full);
+  r_ptr.next.is(r_ptr + 1, when => fifo_rd & ~fifo_empty);
+
+  mem[w_ptr & 0x1fff] <<- w_data if w_en & ~full;
+  fifo_out <<- mem.read(r_ptr & 0x1fff);
+
+  // First-word fall through
+  type states = 'IDLE' | 'ACTIVE' | 'HOLD';
+  var state = signal<states>();
+
+  var readable = signal<bit>();
+  readable <- ~fifo_empty;
+
+  dfa(() => {
+    while (true) {
+      STATE('IDLE');
+      empty <- 1;
+      fifo_rd <- readable;
+      UNTIL(readable);
+      while (readable) {
+        STATE('ACTIVE');
+        empty <- 0;
+        fifo_rd <- readable & r_en;
+        UNTIL(nextCycle());
+        if (!r_en) {
+          STATE('HOLD')
+          empty <- 0;
+          fifo_rd <- readable & r_en;
+          UNTIL(r_en);
+        }
+      }
+    }
+  }, state);
+
+  var hold_reg = signal<T>();
+  hold_reg.next.is(fifo_out, when => state == 'ACTIVE' && !r_en);
+
+  r_data <- (state == 'HOLD') ? hold_reg : fifo_out;
+}
+
+@module('logic')
+export function FifoAxi<const D extends number, T>(depth: D, type: T) {
+  const carryBit = Math.log2(depth);
+  const ptrMask = uint32(depth - 1);
+  return function (idata: UnitAxi.R<T>, odata: UnitAxi.W<T>) {
+    var mem = blockram<T>(depth);
+    var r_ptr = signal<uint32>(0);
+    var w_ptr = signal<uint32>(0);
+    var fifo_out = signal<T>();
+    var fifo_empty = signal<bit>();
+    var fifo_rd = signal<bit>();
+
+    var empty_or_full = signal<bit>();
+    var wrapped = signal<bit>();
+    var not_full = signal<bit>();
+
+    // Trick to distingish full from empty
+    empty_or_full <- (w_ptr & ptrMask) == (r_ptr & ptrMask);
+    wrapped <- r_ptr.bit(carryBit) != w_ptr.bit(carryBit);
+
+    not_full <- ~(empty_or_full & wrapped);
+    fifo_empty <- empty_or_full & ~wrapped;
+
+    w_ptr.next.is(w_ptr + 1, when => idata.valid & not_full);
+    r_ptr.next.is(r_ptr + 1, when => fifo_rd & ~fifo_empty);
+
+    idata.ready <- not_full;
+    mem[w_ptr & ptrMask] <<- idata.data if idata.valid & not_full;
+
+    fifo_out <<- mem.read(r_ptr & ptrMask);
+
+    // First-word fall through
+    type states = 'IDLE' | 'ACTIVE' | 'HOLD';
+    var state = signal<states>();
+
+    var readable = signal<bit>();
+    readable <- ~fifo_empty;
+
+    dfa(() => {
+      while (true) {
+        STATE('IDLE');
+        odata.valid <- 0;
+        fifo_rd <- readable;
+        UNTIL(readable);
+        while (readable) {
+          STATE('ACTIVE');
+          odata.valid <- 1;
+          fifo_rd <- readable & odata.ready;
+          UNTIL(nextCycle());
+          if (!odata.ready) {
+            STATE('HOLD')
+            odata.valid <- 1;
+            fifo_rd <- readable & odata.ready;
+            UNTIL(odata.ready);
+          }
+        }
+      }
+    }, state);
+
+    var hold_reg = signal<T>();
+    hold_reg.next.is(fifo_out, when => state == 'ACTIVE' && !odata.ready);
+
+    odata.data <- (state == 'HOLD') ? hold_reg : fifo_out;
+  }
+}
+
+// A skid buffer: an AXI register slice that registers both the forward path (valid, data) and
+// the backward path (ready), breaking the combinational paths between producer and consumer
+// at full throughput. A word accepted while the consumer stalls goes to the skid register, and
+// ready drops only while that register is full.
+@module('logic')
+export function SkidBufferAxi<T>(type: T) {
+  return function (idata: UnitAxi.R<T>, odata: UnitAxi.W<T>) {
+    var out_valid = signal<bit>(0);
+    var out_data = signal<T>();
+    var skid_valid = signal<bit>(0);
+    var skid_data = signal<T>();
+
+    var in_fire = signal<bit>();
+    var out_free = signal<bit>();
+
+    // The input is accepted while the skid register is empty.
+    idata.ready <- ~skid_valid;
+    in_fire <- idata.valid & ~skid_valid;
+    // The output register can load this cycle: it is empty or its word is being taken.
+    out_free <- ~out_valid | odata.ready;
+
+    // A word accepted while the output register is held goes to the skid register, which
+    // drains into the output register when the consumer takes the word ahead of it.
+    skid_data <<- idata.data if in_fire & ~out_free;
+    skid_valid <<- 1 if in_fire & ~out_free;
+    skid_valid <<- 0 if odata.ready;
+
+    // The skid register is never full while a word is accepted, so the loads are exclusive.
+    out_data <<- skid_data if skid_valid & odata.ready;
+    out_data <<- idata.data if in_fire & out_free;
+    out_valid <<- 1 if (skid_valid | in_fire) & out_free;
+    out_valid <<- 0 if out_free;
+
+    odata.valid <- out_valid;
+    odata.data <- out_data;
+  }
+}
+
+@module('logic')
+export function ZipDeskewFifo<const W0 extends number, const W1 extends number, const D extends number>(width0: W0, width1: W1, depth: D) {
+  type Wide = UInt<max<W0, W1>>;
+  if (depth < 1) {
+    throw new Error("depth must be at least 1");
+  } else if (Math.log2(depth) != Math.floor(Math.log2(depth))) {
+    throw new Error("depth must be a power of two");
+  }
+  const carryBit = Math.log2(depth);
+  const ptrMask = uint32(depth - 1);
+  return function (idata0: UnitAxi.R<UInt<W0>>, idata1: UnitAxi.R<UInt<W1>>, odata: UnitAxi.W<UInt<add<W0, W1>>>) {
+    var data0_w = signal<Wide>();
+    var data1_w = signal<Wide>();
+    var data0_o = signal<UInt<W0>>();
+    var data1_o = signal<UInt<W1>>();
+    var data0_o_valid = signal<bit>();
+    var data1_o_valid = signal<bit>();
+
+    var r_ptr = signal<uint32>(0);
+    var w_ptr = signal<uint32>(0);
+    var empty_or_full = signal<bit>();
+    var wrapped = signal<bit>();
+    var not_full = signal<bit>();
+    var readable = signal<bit>();
+    var fifo_mem_rd = signal<bit>();
+    var fifo_mem_wr = signal<bit>();
+
+    var fifo_head = signal<Wide>();
+    var fifo_empty = signal<bit>();
+    var fifo_out = signal<Wide>();
+    var fifo_valid = signal<bit>();
+    var fifo_push0 = signal<bit>();
+    var fifo_push1 = signal<bit>();
+    var fifo_push = signal<bit>();
+    var fifo_pop_last = signal<bit>();
+
+    var dequeue = signal<bit>();
+
+    // 0: no skew/fifo empty
+    // 1: input 0 leads/in fifo,
+    // 2: input 1 leads/in fifo
+    var skew_state = signal<UInt<2>>(0);
+
+    skew_state <<- 1 if fifo_push0;
+    skew_state <<- 2 if fifo_push1;
+    skew_state <<- 0 if fifo_pop_last;
+
+    fifo_push0 <- idata0.valid & ~idata1.valid if skew_state == 0;
+    fifo_push0 <- idata0.valid & not_full if skew_state == 1;
+    fifo_push0 <- 0;
+
+    fifo_push1 <- idata1.valid & ~idata0.valid if skew_state == 0;
+    fifo_push1 <- idata1.valid & not_full if skew_state == 2;
+    fifo_push1 <- 0;
+
+    fifo_push <- fifo_push0 | fifo_push1;
+    fifo_mem_wr <- fifo_push & fifo_valid & ~fifo_pop_last & not_full;
+
+    fifo_pop_last <- dequeue & fifo_empty & fifo_valid;
+
+    // Trick to distingish full from empty
+    empty_or_full <- (w_ptr & ptrMask) == (r_ptr & ptrMask);
+    wrapped <- r_ptr.bit(carryBit) != w_ptr.bit(carryBit);
+
+    not_full <- ~(empty_or_full & wrapped);
+    fifo_empty <- empty_or_full & ~wrapped;
+
+    w_ptr <<- w_ptr + 1 if fifo_mem_wr;
+    r_ptr <<- r_ptr + 1 if fifo_mem_rd;
+
+    //////// FIFO storage
+
+    var fifo_push_data = signal<Wide>();
+    fifo_push_data <- fifo_push0 ? data0_w : data1_w;
+
+    if (depth <= 4) {
+      var regs = bank(depth, _ => signal<Wide>());
+      var regs_out = signal<Wide>();
+
+      for (let i = 0; i < depth; i++) {
+        regs[i] <<- fifo_push_data if fifo_push && fifo_mem_wr && (w_ptr == i);
+        regs_out <- regs[i] if r_ptr == i;
+      }
+
+      fifo_head <<- data0_w if fifo_push0 & (~fifo_valid | fifo_pop_last);
+      fifo_head <<- data1_w if fifo_push1 & (~fifo_valid | fifo_pop_last);
+      fifo_head <<- regs_out if fifo_mem_rd;
+    } else {
+      var mem = blockram<Wide>(depth);
+
+      mem[w_ptr & ptrMask] <<- fifo_push_data if fifo_push & fifo_mem_wr;
+
+      fifo_head <<- data0_w if fifo_push0 & (~fifo_valid | fifo_pop_last);
+      fifo_head <<- data1_w if fifo_push1 & (~fifo_valid | fifo_pop_last);
+      fifo_head <<- mem.read(r_ptr & ptrMask) if fifo_mem_rd;
+    }
+
+    readable <- ~fifo_empty;
+
+    type states = 'IDLE' | 'FIRST' | 'ACTIVE' | 'HOLD';
+    var state = signal<states>();
+
+    dfa(() => {
+      while (true) {
+        STATE('IDLE');
+        fifo_valid <- 0;
+        fifo_mem_rd <- 0;
+        UNTIL(fifo_push);
+        while (fifo_push) {
+          STATE('FIRST');
+          fifo_valid <- 1;
+          fifo_mem_rd <- readable & dequeue;
+          UNTIL(dequeue)
+        }
+        while (readable) {
+          STATE('ACTIVE');
+          fifo_valid <- 1;
+          fifo_mem_rd <- readable & dequeue;
+          UNTIL(dequeue);
+        }
+      }
+    }, state);
+
+    fifo_out <- fifo_head;
+
+    data0_w <- extend<Wide>(idata0.data);
+    data1_w <- extend<Wide>(idata1.data);
+
+    data0_o <- (skew_state == 1) ? fifo_out.slice<UInt<W0>>(0) : idata0.data;
+    data1_o <- (skew_state == 2) ? fifo_out.slice<UInt<W1>>(0) : idata1.data;
+    data0_o_valid <- (skew_state == 1) ? fifo_valid : idata0.valid;
+    data1_o_valid <- (skew_state == 2) ? fifo_valid : idata1.valid;
+
+    odata.data <- concat(data0_o, data1_o);
+    odata.valid <- data0_o_valid & data1_o_valid;
+
+    dequeue <- data0_o_valid & data1_o_valid & odata.ready;
+  }
+}
+
+type ZipLagSide = 'Left' | 'Right';
+
+@module('logic')
+export function ZipDeskewLeftLag<const W0 extends number, const W1 extends number, const D extends number>(type0: UInt<W0>, type1: UInt<W1>, depth: D) {
+  if (depth < 1) {
+    throw new Error("depth must be at least 1");
+  } else if (Math.log2(depth) != Math.floor(Math.log2(depth))) {
+    throw new Error("depth must be a power of two");
+  }
+  const carryBit = Math.log2(depth);
+  const ptrMask = uint32(depth - 1);
+  // Left lag, means right leads, so buffer idata1.
+  return function (idata0: UnitAxi.R<UInt<W0>>, idata1: UnitAxi.R<UInt<W1>>, odata: UnitAxi.W<UInt<add<W0, W1>>>) {
+    var data0_o = signal<UInt<W0>>();
+    var data1_o = signal<UInt<W1>>();
+    var data0_o_valid = signal<bit>();
+    var data1_o_valid = signal<bit>();
+
+    var r_ptr = signal<uint32>(0);
+    var w_ptr = signal<uint32>(0);
+    var empty_or_full = signal<bit>();
+    var wrapped = signal<bit>();
+    var not_full = signal<bit>();
+    var readable = signal<bit>();
+    var fifo_mem_rd = signal<bit>();
+    var fifo_mem_wr = signal<bit>();
+
+    var fifo_head = signal<UInt<W1>>();
+    var fifo_empty = signal<bit>();
+    var fifo_out = signal<UInt<W1>>();
+    var fifo_valid = signal<bit>();
+    var fifo_push1 = signal<bit>();
+    var fifo_push = signal<bit>();
+    var fifo_pop_last = signal<bit>();
+
+    var dequeue = signal<bit>();
+
+    // 0: no skew/fifo empty
+    // 1: input 1 leads/in fifo
+    var skew_state = signal<bit>(0);
+
+    skew_state <<- 1 if fifo_push1;
+    skew_state <<- 0 if fifo_pop_last;
+
+    fifo_push1 <- idata1.valid & ~idata0.valid if skew_state == 0;
+    fifo_push1 <- idata1.valid & not_full;
+
+    fifo_push <- fifo_push1;
+    fifo_mem_wr <- fifo_push & fifo_valid & ~fifo_pop_last & not_full;
+
+    fifo_pop_last <- dequeue & fifo_empty & fifo_valid;
+
+    // Trick to distingish full from empty
+    empty_or_full <- (w_ptr & ptrMask) == (r_ptr & ptrMask);
+    wrapped <- r_ptr.bit(carryBit) != w_ptr.bit(carryBit);
+
+    not_full <- ~(empty_or_full & wrapped);
+    fifo_empty <- empty_or_full & ~wrapped;
+
+    w_ptr <<- w_ptr + 1 if fifo_mem_wr;
+    r_ptr <<- r_ptr + 1 if fifo_mem_rd;
+
+    //////// FIFO storage
+
+    if (depth <= 4) {
+      var regs = bank(depth, _ => signal<UInt<W1>>());
+      var regs_out = signal<UInt<W1>>();
+
+      for (let i = 0; i < depth; i++) {
+        regs[i] <<- idata1.data if fifo_push1 && fifo_mem_wr && (w_ptr == i);
+        regs_out <- regs[i] if r_ptr == i;
+      }
+
+      fifo_head <<- idata1.data if fifo_push1 & (~fifo_valid | fifo_pop_last);
+      fifo_head <<- regs_out if fifo_mem_rd;
+    } else {
+      var mem = blockram<UInt<W1>>(depth);
+
+      mem[w_ptr & ptrMask] <<- idata1.data if fifo_push1 & fifo_mem_wr;
+
+      fifo_head <<- idata1.data if fifo_push1 & (~fifo_valid | fifo_pop_last);
+      fifo_head <<- mem.read(r_ptr & ptrMask) if fifo_mem_rd;
+    }
+
+    readable <- ~fifo_empty;
+
+    type states = 'IDLE' | 'FIRST' | 'ACTIVE' | 'HOLD';
+    var state = signal<states>();
+
+    dfa(() => {
+      while (true) {
+        STATE('IDLE');
+        fifo_valid <- 0;
+        fifo_mem_rd <- 0;
+        UNTIL(fifo_push);
+        while (fifo_push) {
+          STATE('FIRST');
+          fifo_valid <- 1;
+          fifo_mem_rd <- readable & dequeue;
+          UNTIL(dequeue)
+        }
+        while (readable) {
+          STATE('ACTIVE');
+          fifo_valid <- 1;
+          fifo_mem_rd <- readable & dequeue;
+          UNTIL(dequeue);
+        }
+      }
+    }, state);
+
+    fifo_out <- fifo_head;
+
+    data0_o <- idata0.data;
+    data1_o <- (skew_state == 1) ? fifo_out.slice<UInt<W1>>(0) : idata1.data;
+    data0_o_valid <- idata0.valid;
+    data1_o_valid <- (skew_state == 1) ? fifo_valid : idata1.valid;
+
+    odata.data <- concat(data0_o, data1_o);
+    odata.valid <- data0_o_valid & data1_o_valid;
+
+    dequeue <- data0_o_valid & data1_o_valid & odata.ready;
+  }
+}
+
+@module('logic')
+export function ZipDeskewRightLag<const W0 extends number, const W1 extends number, const D extends number>(type0: UInt<W0>, type1: UInt<W1>, depth: D) {
+  if (depth < 1) {
+    throw new Error("depth must be at least 1");
+  } else if (Math.log2(depth) != Math.floor(Math.log2(depth))) {
+    throw new Error("depth must be a power of two");
+  }
+  const carryBit = Math.log2(depth);
+  const ptrMask = uint32(depth - 1);
+  // Right lag, means left leads, so buffer idata0.
+  return function (idata0: UnitAxi.R<UInt<W0>>, idata1: UnitAxi.R<UInt<W1>>, odata: UnitAxi.W<UInt<add<W0, W1>>>) {
+    var data0_w = signal<UInt<W0>>();
+    var data0_o = signal<UInt<W0>>();
+    var data1_o = signal<UInt<W1>>();
+    var data0_o_valid = signal<bit>();
+    var data1_o_valid = signal<bit>();
+
+    var r_ptr = signal<uint32>(0);
+    var w_ptr = signal<uint32>(0);
+    var empty_or_full = signal<bit>();
+    var wrapped = signal<bit>();
+    var not_full = signal<bit>();
+    var readable = signal<bit>();
+    var fifo_mem_rd = signal<bit>();
+    var fifo_mem_wr = signal<bit>();
+
+    var fifo_head = signal<UInt<W0>>();
+    var fifo_empty = signal<bit>();
+    var fifo_out = signal<UInt<W0>>();
+    var fifo_valid = signal<bit>();
+    var fifo_push0 = signal<bit>();
+    var fifo_push = signal<bit>();
+    var fifo_pop_last = signal<bit>();
+
+    var dequeue = signal<bit>();
+
+    // 0: no skew/fifo empty
+    // 1: input 0 leads/in fifo,
+    var skew_state = signal<bit>(0);
+
+    skew_state <<- 1 if fifo_push0;
+    skew_state <<- 0 if fifo_pop_last;
+
+    fifo_push0 <- idata0.valid & ~idata1.valid if skew_state == 0;
+    fifo_push0 <- idata0.valid & not_full if skew_state == 1;
+    fifo_push0 <- 0;
+
+    fifo_push <- fifo_push0;
+    fifo_mem_wr <- fifo_push & fifo_valid & ~fifo_pop_last & not_full;
+
+    fifo_pop_last <- dequeue & fifo_empty & fifo_valid;
+
+    // Trick to distingish full from empty
+    empty_or_full <- (w_ptr & ptrMask) == (r_ptr & ptrMask);
+    wrapped <- r_ptr.bit(carryBit) != w_ptr.bit(carryBit);
+
+    not_full <- ~(empty_or_full & wrapped);
+    fifo_empty <- empty_or_full & ~wrapped;
+
+    w_ptr <<- w_ptr + 1 if fifo_mem_wr;
+    r_ptr <<- r_ptr + 1 if fifo_mem_rd;
+
+    //////// FIFO storage
+
+    if (depth <= 4) {
+      var regs = bank(depth, _ => signal<UInt<W0>>());
+      var regs_out = signal<UInt<W0>>();
+
+      for (let i = 0; i < depth; i++) {
+        regs[i] <<- idata0.data if fifo_push0 && fifo_mem_wr && (w_ptr == i);
+        regs_out <- regs[i] if r_ptr == i;
+      }
+
+      fifo_head <<- idata0.data if fifo_push0 & (~fifo_valid | fifo_pop_last);
+      fifo_head <<- regs_out if fifo_mem_rd;
+    } else {
+      var mem = blockram<UInt<W0>>(depth);
+
+      mem[w_ptr & ptrMask] <<- idata0.data if fifo_push0 & fifo_mem_wr;
+
+      fifo_head <<- idata0.data if fifo_push0 & (~fifo_valid | fifo_pop_last);
+      fifo_head <<- mem.read(r_ptr & ptrMask) if fifo_mem_rd;
+    }
+
+    readable <- ~fifo_empty;
+
+    type states = 'IDLE' | 'FIRST' | 'ACTIVE' | 'HOLD';
+    var state = signal<states>();
+
+    dfa(() => {
+      while (true) {
+        STATE('IDLE');
+        fifo_valid <- 0;
+        fifo_mem_rd <- 0;
+        UNTIL(fifo_push);
+        while (fifo_push) {
+          STATE('FIRST');
+          fifo_valid <- 1;
+          fifo_mem_rd <- readable & dequeue;
+          UNTIL(dequeue)
+        }
+        while (readable) {
+          STATE('ACTIVE');
+          fifo_valid <- 1;
+          fifo_mem_rd <- readable & dequeue;
+          UNTIL(dequeue);
+        }
+      }
+    }, state);
+
+    fifo_out <- fifo_head;
+
+    data0_o <- (skew_state == 1) ? fifo_out : idata0.data;
+    data1_o <- idata1.data;
+    data0_o_valid <- (skew_state == 1) ? fifo_valid : idata0.valid;
+    data1_o_valid <- idata1.valid;
+
+    odata.data <- concat(data0_o, data1_o);
+    odata.valid <- data0_o_valid & data1_o_valid;
+
+    dequeue <- data0_o_valid & data1_o_valid & odata.ready;
+  }
+}
+
+
+@module('logic')
+export function ZipSidedDeskew<const W0 extends number, const W1 extends number, const D extends number>(type0: UInt<W0>, type1: UInt<W1>, side: ZipLagSide, depth: D) {
+  if (depth < 1) {
+    throw new Error("depth must be at least 1");
+  } else if (Math.log2(depth) != Math.floor(Math.log2(depth))) {
+    throw new Error("depth must be a power of two");
+  }
+  return function (idata0: UnitAxi.R<UInt<W0>>, idata1: UnitAxi.R<UInt<W1>>, odata: UnitAxi.W<UInt<add<W0, W1>>>) {
+    if (side == 'Left') {
+      ZipDeskewLeftLag(type0, type1, depth)(idata0, idata1, odata);
+    } else {
+      ZipDeskewRightLag(type0, type1, depth)(idata0, idata1, odata);
+    }
+  };
+}

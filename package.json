@@ -1,0 +1,30 @@
+{
+  "name": "@streamlogic/imagelib",
+  "version": "0.1.0-beta.1",
+  "license": "SEE LICENSE IN LICENSE.md",
+  "description": "Image processing modules for Jackrabbit",
+  "author": "StreamLogic LLC",
+  "exports": {
+    "./*": {
+      "jackrabbit": "./src/*.tslx",
+      "types": "./dist/*.d.ts",
+      "default": "./dist/*.js"
+    }
+  },
+  "files": [
+    "src",
+    "dist/**/*.js",
+    "dist/**/*.d.ts"
+  ],
+  "scripts": {
+    "build": "jrbc -p tsconfig.json --noEmit false --declaration --outDir dist",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "@streamlogic/jackrabbit": "^0.1.0-0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "sharp": "^0.35.6"
+  }
+}

@@ -1,0 +1,109 @@
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim, Vector, vector, asLogic } from "@streamlogic/jackrabbit/core";
+import { UnitAxi } from "@streamlogic/jackrabbit/core/transactional";
+import { unroll } from "@streamlogic/jackrabbit/core/hls";
+import { pixelMapFn } from "../src/cores";
+import { SkidBufferAxi, FifoAxi } from "../src/fifolib";
+
+// Prototype of pixels as Vectors: an RGB pixel is a Vector<3, uint8> of its channels, [r, g, b],
+// packed with r in the high bits as UInt<24> pixels are. The pixels go through logic modules
+// (a skid buffer, a FIFO) as signals, and an HLS kernel compares them channel by channel.
+type Rgb3 = Vector<3, uint8>;
+
+const COUNT = 8;
+const PIXELS: number[][] = [
+  [0x80, 0x40, 0x20], [0x7f, 0xff, 0xff], [0xff, 0x3f, 0xff], [0x80, 0x40, 0x1f],
+  [0x00, 0x00, 0x00], [0xff, 0xff, 0xff], [0x90, 0x50, 0x20], [0x80, 0x41, 0x21],
+];
+const EXPECTED = [1, 0, 0, 0, 0, 1, 1, 1];
+
+// Each channel of a at least the one of b: generic in the number of channels and their width.
+function pxlGE<const N extends number, const B extends number>(a: Vector<N, UInt<B>>, b: Vector<N, UInt<B>>): bit {
+  return a.every((c, i) => {
+    unroll();
+    return c >= b[i];
+  }) ? 1 : 0;
+}
+
+// The design under test: a skid buffer and a FIFO of Vector pixels, then the threshold.
+@module('logic')
+function VectorThreshold(
+  ivalid: IPort<bit>, iready: OPort<bit>, idata: IPort<Rgb3>,
+  ovalid: OPort<bit>, oready: IPort<bit>, odata: OPort<bit>
+) {
+  const threshold: Rgb3 = vector(3, i => [0x80, 0x40, 0x20][i]);
+  const input = UnitAxi.create<Rgb3>();
+  const buffered = UnitAxi.create<Rgb3>();
+  const queued = UnitAxi.create<Rgb3>();
+  const output = UnitAxi.create<bit>();
+  input.writer.valid <- ivalid;
+  input.writer.data <- idata;
+  iready <- input.writer.ready;
+  SkidBufferAxi(typeOf<Rgb3>())(input.reader, buffered.writer);
+  FifoAxi(4, typeOf<Rgb3>())(buffered.reader, queued.writer);
+  const mod = asLogic(pixelMapFn({ width: 4, height: 2 }, (px: Rgb3) => pxlGE(px, threshold)));
+  mod(queued.reader, output.writer);
+  ovalid <- output.reader.valid;
+  odata <- output.reader.data;
+  output.reader.ready <- oready;
+}
+
+// Offers the pixels in order, each held until it is accepted.
+@module('test')
+function Source(valid: OPort<bit>, ready: IPort<bit>, data: OPort<Rgb3>) {
+  var next = 0;
+  const pixel = (k: number) => vector(3, i => PIXELS[k][i]) as Rgb3;
+  valid.force(1);
+  data.force(pixel(0));
+  monitor.capture([valid, ready], (v, r) => {
+    if (v && r) {
+      next += 1;
+    }
+    if (next < COUNT) {
+      valid.force(1);
+      data.force(pixel(next));
+    } else {
+      valid.force(0);
+    }
+  });
+}
+
+// Takes the bits, with an irregular ready pattern, checking each against the expected one.
+@module('test')
+function Sink(valid: IPort<bit>, ready: OPort<bit>, data: IPort<bit>) {
+  const pattern = [1, 1, 0, 1, 0, 0, 1, 1];
+  var received = 0;
+  var errors = 0;
+  monitor.capture([valid, ready, data], (v, r, d) => {
+    if (v && r) {
+      const x = Number(d);
+      console.log(x);
+      if (x != EXPECTED[received]) {
+        console.log(`ERROR: pixel ${received}: expected ${EXPECTED[received]}, got ${x}`);
+        errors += 1;
+      }
+      received += 1;
+    }
+  });
+  for (var i = 0; i < 200 && received < COUNT; i++) {
+    ready.force(pattern[i % pattern.length]);
+    sleep(1);
+  }
+  console.log(received == COUNT && errors == 0 ? 'PASS' : `FAIL: received ${received} of ${COUNT}, ${errors} errors`);
+  endsim();
+}
+
+@module('test')
+function test_vector_pixel() {
+  var ivalid = signal<bit>();
+  var iready = signal<bit>();
+  var idata = signal<Rgb3>();
+  var ovalid = signal<bit>();
+  var oready = signal<bit>();
+  var odata = signal<bit>();
+  Source(ivalid, iready, idata);
+  Sink(ovalid, oready, odata);
+  VectorThreshold(ivalid, iready, idata, ovalid, oready, odata);
+}
+
+test_vector_pixel();
+simulate(-1);

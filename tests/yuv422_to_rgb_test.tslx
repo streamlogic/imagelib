@@ -1,0 +1,129 @@
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim, vec } from "@streamlogic/jackrabbit/core";
+import { ToRgb } from "../src/conversions";
+import { newImgStream } from "../src/image";
+import { Yuv422, Yuv422Pxl, RgbPxl } from "../src/pixel";
+
+// Converts a 16x6 YUV 4:2:2 image to RGB. Pixels come in pairs that share their chroma, the
+// first with u and the second with v: (y0, u), (y1, v). ToRgb converts a pair at a time
+// (HorzTileMap), so this also checks that tiles are put back in order and that none of their
+// pixels is lost when the consumer is slow: each third of the image is taken with its own
+// ready pattern.
+const WIDTH = 16;
+const HEIGHT = 6;
+const COUNT = WIDTH * HEIGHT;
+const TOLERANCE = 2;
+
+// Pairs, as [y0, u, y1, v]. The luma of most differs, to tell their pixels apart.
+const PAIRS = [
+  [10, 128, 20, 128], [30, 128, 40, 128], [200, 128, 255, 128], [0, 128, 128, 128],
+  // red, green, blue
+  [76, 85, 70, 255], [150, 44, 140, 21], [29, 255, 45, 107],
+  // clamped at 0 and at 255
+  [0, 0, 255, 255], [255, 0, 0, 0], [16, 255, 235, 0],
+  // muted colors
+  [120, 100, 90, 150], [60, 140, 180, 110],
+];
+
+// The ready patterns: always, one cycle in four, and irregular.
+const PATTERNS = [[1], [0, 0, 0, 1], [1, 1, 0, 1, 0, 0, 1, 1]];
+
+function pairOf(k: number): number[] {
+  return PAIRS[(k >> 1) % PAIRS.length];
+}
+
+// The exact conversion of pixel k, rounded and clamped.
+function exact(k: number): number[] {
+  const pair = pairOf(k);
+  const y = pair[k % 2 == 0 ? 0 : 2];
+  const u = pair[1];
+  const v = pair[3];
+  return [
+    y + 1.402 * (v - 128),
+    y - 0.34414 * (u - 128) - 0.71414 * (v - 128),
+    y + 1.772 * (u - 128),
+  ].map(x => Math.max(0, Math.min(255, Math.round(x))));
+}
+
+// The design under test: ToRgb between the ports of a YUV 4:2:2 input and an RGB output.
+@module('logic')
+function Yuv422ToRgb(
+  ivalid: IPort<bit>, iready: OPort<bit>, idata: IPort<Yuv422Pxl>,
+  ovalid: OPort<bit>, oready: IPort<bit>, odata: OPort<RgbPxl>
+) {
+  const input = newImgStream(WIDTH, HEIGHT, Yuv422);
+  input.valid <- ivalid;
+  input.data <- idata;
+  iready <- input.ready;
+  const output = ToRgb()(input);
+  ovalid <- output.valid;
+  odata <- output.data;
+  output.ready <- oready;
+}
+
+// Offers the pixels in order, each held until it is accepted.
+@module('test')
+function Source(valid: OPort<bit>, ready: IPort<bit>, data: OPort<Yuv422Pxl>) {
+  const pixel = (k: number): Yuv422Pxl => {
+    const pair = pairOf(k);
+    return k % 2 == 0 ? vec(uint8(pair[0]), uint8(pair[1])) : vec(uint8(pair[2]), uint8(pair[3]));
+  };
+  var next = 0;
+  valid.force(1);
+  data.force(pixel(0));
+  monitor.capture([valid, ready], (v, r) => {
+    if (v && r) {
+      next += 1;
+    }
+    if (next < COUNT) {
+      valid.force(1);
+      data.force(pixel(next));
+    } else {
+      valid.force(0);
+    }
+  });
+}
+
+// Takes the pixels, checking each against the exact conversion.
+@module('test')
+function Sink(valid: IPort<bit>, ready: OPort<bit>, data: IPort<RgbPxl>) {
+  var received = 0;
+  var errors = 0;
+  monitor.capture([valid, ready, data], (v, r, d) => {
+    if (v && r) {
+      const got = [Number(d[0]), Number(d[1]), Number(d[2])];
+      const expected = exact(received);
+      // Written so that a channel without a value (NaN) is an error.
+      if (!got.every((x, i) => Math.abs(x - expected[i]) <= TOLERANCE)) {
+        console.log(`ERROR: pixel ${received}: expected ${expected}, got ${got}`);
+        errors += 1;
+      }
+      received += 1;
+    }
+  });
+  for (var i = 0; i < 10 * COUNT && received < COUNT; i++) {
+    const pattern = PATTERNS[Math.floor(received * PATTERNS.length / COUNT)];
+    ready.force(pattern[i % pattern.length]);
+    sleep(1);
+  }
+  // A pixel too many would come after the last one.
+  ready.force(1);
+  sleep(20);
+  console.log(received == COUNT && errors == 0 ? 'PASS' : `FAIL: received ${received} of ${COUNT}, ${errors} errors`);
+  endsim();
+}
+
+@module('test')
+function test_yuv422_to_rgb() {
+  var ivalid = signal<bit>();
+  var iready = signal<bit>();
+  var idata = signal<Yuv422Pxl>();
+  var ovalid = signal<bit>();
+  var oready = signal<bit>();
+  var odata = signal<RgbPxl>();
+  Source(ivalid, iready, idata);
+  Sink(ovalid, oready, odata);
+  Yuv422ToRgb(ivalid, iready, idata, ovalid, oready, odata);
+}
+
+test_yuv422_to_rgb();
+simulate(-1);

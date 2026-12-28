@@ -1,0 +1,66 @@
+import { IPort, OPort, sleep, monitor, simulate, endsim } from "@streamlogic/jackrabbit/core";
+import { SkidBufferAxi } from "../src/fifolib"
+import { UnitAxi } from "@streamlogic/jackrabbit/core/transactional";
+
+const COUNT = 16;
+
+// Offers the words 1..COUNT in order, each held until the buffer accepts it, with a gap in
+// the middle.
+@module('test')
+function Source(ready: IPort<bit>, valid: OPort<bit>, data: OPort<uint8>) {
+  var next = 1;
+  var gap = 0;
+  valid.force(0);
+  monitor.capture([valid, ready], (v, r) => {
+    if (v && r) {
+      next += 1;
+      if (next == 6) {
+        gap = 3;
+      }
+    }
+    if (gap > 0) {
+      gap -= 1;
+      valid.force(0);
+    } else if (next <= COUNT) {
+      valid.force(1);
+      data.force(next);
+    } else {
+      valid.force(0);
+    }
+  });
+}
+
+// Takes words with an irregular ready pattern, printing each one and checking the order.
+@module('test')
+function Sink(ready: OPort<bit>, valid: IPort<bit>, data: IPort<uint8>) {
+  const pattern = [1, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 1];
+  var expected = 1;
+  monitor.capture([valid, ready, data], (v, r, d) => {
+    if (v && r) {
+      var x = d as number;
+      console.log(x);
+      if (x != expected) {
+        console.log(`ERROR: expected ${expected}, got ${x}`);
+      }
+      expected += 1;
+    }
+  });
+  for (var i = 0; i < 60; i++) {
+    ready.force(pattern[i % pattern.length]);
+    sleep(1);
+  }
+  console.log(expected - 1 == COUNT ? 'PASS' : `FAIL: received ${expected - 1} of ${COUNT}`);
+  endsim();
+}
+
+@module('test')
+function test_skid_buffer() {
+  var input = UnitAxi.create<uint8>();
+  var output = UnitAxi.create<uint8>();
+  Source(input.writer.ready, input.writer.valid, input.writer.data);
+  Sink(output.reader.ready, output.reader.valid, output.reader.data);
+  SkidBufferAxi(typeOf<uint8>())(input.reader, output.writer);
+}
+
+test_skid_buffer();
+simulate(-1)

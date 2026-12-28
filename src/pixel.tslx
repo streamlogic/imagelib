@@ -1,0 +1,70 @@
+import { Vector, vec } from "@streamlogic/jackrabbit/core";
+
+// A pixel is a Vector of its channels: an RGB pixel is the Vector<3, uint8> [r, g, b], a gray one
+// the Vector<1, uint8> [y]. Signals, streams and functions carry it packed, the first channel in
+// the high bits, so an RGB pixel is the same 24 bits as 0xRRGGBB.
+
+export function pxlTypeVal<const K extends PxlKind, const CH extends number, const B extends number>(kind: K, channels: CH, bitsPerChannel: B): PxlTypeOf<K, CH, B> {
+  return { kind, channels, bitsPerChannel };
+}
+
+export type PxlKind = 'rgb' | 'rgba' | 'yuv422' | 'yuv' | 'hsv' | 'gray' | 'uvec' | 'svec';
+// The type of a pixel: its kind, its channels and their width. T is the type of its value.
+export type PxlType<K extends PxlKind, T extends PxlValue, CH extends number, B extends number> = { kind: K, channels: CH, bitsPerChannel: B, _phantom?: T }
+// The value of a pixel of CH channels of B bits.
+export type PxlValue<CH extends number = number, B extends number = number> = Vector<CH, UInt<B>>;
+// The pixel type of kind K with CH channels of B bits.
+export type PxlTypeOf<K extends PxlKind, CH extends number, B extends number> = PxlType<K, PxlValue<CH, B>, CH, B>;
+// Any pixel type, as a constraint.
+export type AnyPxlType = PxlType<PxlKind, PxlValue, number, number>;
+
+export type RgbT = PxlTypeOf<'rgb', 3, 8>;
+export type RgbaT = PxlTypeOf<'rgba', 4, 8>;
+export type Yuv422T = PxlTypeOf<'yuv422', 2, 8>;
+export type YuvT = PxlTypeOf<'yuv', 3, 8>;
+export type HsvT = PxlTypeOf<'hsv', 3, 8>;
+export type GrayT = PxlTypeOf<'gray', 1, 8>;
+export type BinaryT = PxlTypeOf<'gray', 1, 1>;
+export const Rgb: RgbT = pxlTypeVal('rgb', 3, 8);
+export const Rgba: RgbaT = pxlTypeVal('rgba', 4, 8);
+export const Yuv422: Yuv422T = pxlTypeVal('yuv422', 2, 8);
+export const Yuv: YuvT = pxlTypeVal('yuv', 3, 8);
+export const Hsv: HsvT = pxlTypeVal('hsv', 3, 8);
+export const Gray: GrayT = pxlTypeVal('gray', 1, 8);
+export const Binary: BinaryT = pxlTypeVal('gray', 1, 1);
+
+export type PxlValueType<T extends AnyPxlType> = T['_phantom'];
+export type PxlChanType<T extends AnyPxlType> = UInt<T['bitsPerChannel']>;
+export type RgbPxl = PxlValueType<RgbT>;
+export type RgbaPxl = PxlValueType<RgbaT>;
+export type Yuv422Pxl = PxlValueType<Yuv422T>;
+export type GrayPxl = PxlValueType<GrayT>;
+export type HsvPxl = PxlValueType<HsvT>;
+export type YuvPxl = PxlValueType<YuvT>;
+export type BinaryPxl = PxlValueType<BinaryT>;
+
+export function rgb(r: uint8, g: uint8, b: uint8): RgbPxl {
+  return vec(r, g, b);
+}
+
+export function rgba(r: uint8, g: uint8, b: uint8, a: uint8): RgbaPxl {
+  return vec(r, g, b, a);
+}
+
+export function hsv(h: uint8, s: uint8, v: uint8): HsvPxl {
+  return vec(h, s, v);
+}
+
+export function yuv(y: uint8, u: uint8, v: uint8): YuvPxl {
+  return vec(y, u, v);
+}
+
+// Each channel of a at least the one of b. The channels of an 'svec' pixel are signed.
+@inline
+export function pxlCompareGE<const CH extends number, const B extends number>(tv: PxlTypeOf<PxlKind, CH, B>, a: PxlValue<CH, B>, b: PxlValue<CH, B>): bit {
+  if (tv.kind === 'svec') {
+    return a.every((c, i) => int<B>(c) >= int<B>(b[i]));
+  } else {
+    return a.every((c, i) => c >= b[i]);
+  }
+}

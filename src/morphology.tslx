@@ -1,0 +1,18 @@
+import { pipeline, flatten, breakpar } from "@streamlogic/jackrabbit/core/hls";
+import { asLogic } from "@streamlogic/jackrabbit/core";
+import { pixelMapFn } from "./cores";
+import { vec } from "@streamlogic/jackrabbit/core";
+import { Binary, BinaryPxl, BinaryT } from "./pixel";
+import { ImgStream, newImgStream } from "./image";
+
+
+@module('logic')
+export function Invert<const Width extends number, const Height extends number>(img: ImgStream<Width, Height, BinaryT>) {
+  const mod = asLogic(pixelMapFn({ width: img.width, height: img.height }, function (value: BinaryPxl): BinaryPxl {
+    const inverted: bit = value[0] == 0 ? 1 : 0;
+    return vec(inverted);
+  }));
+  const output = newImgStream(img.width, img.height, Binary);
+  mod(img.reader(), output.writer());
+  return output;
+}

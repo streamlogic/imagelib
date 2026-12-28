@@ -1,0 +1,170 @@
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim, vec } from "@streamlogic/jackrabbit/core";
+import { CFA, DemosaicMhc } from "../src/conversions";
+import { newImgStream } from "../src/image";
+import { Gray, GrayPxl, RgbPxl } from "../src/pixel";
+
+// Demosaics an 8x6 raw image with each of the CFA patterns, with the Malvar-He-Cutler filters: the
+// color a pixel was taken with is kept, and each of the other two is the bilinear average of its
+// neighbors, corrected by how much the pixel differs from the ones of its own color around it.
+// DemosaicMhc uses the 'mirror' border, so the pixels on the edges are checked too.
+const WIDTH = 8;
+const HEIGHT = 6;
+const COUNT = WIDTH * HEIGHT;
+
+// The raw image: values without any symmetry, so that two averages are rarely the same.
+function pixelAt(x: number, y: number): number {
+  return (x * x * 37 + y * y * 59 + x * y * 23 + 11) % 256;
+}
+
+// Outside of the image, the pixels mirror those inside, as kernelMapAxi's 'mirror' border
+// does: x = -1 is x = 1, so that the pattern of colors goes on.
+function mirror(v: number, size: number): number {
+  return v < 0 ? -v : v >= size ? 2 * (size - 1) - v : v;
+}
+
+function raw(x: number, y: number): number {
+  return pixelAt(mirror(x, WIDTH), mirror(y, HEIGHT));
+}
+
+// The color of a raw pixel: the pattern's letters are those of the top-left 2x2 pixels, row by row.
+function colorAt(cfa: CFA, x: number, y: number): string {
+  return cfa[(y & 1) * 2 + (x & 1)];
+}
+
+// The RGB pixel expected at (x, y). The filters'
+// coefficients are in 1/16ths, and the results are rounded and clamped.
+function expectedAt(cfa: CFA, x: number, y: number): number[] {
+  const at = (dx: number, dy: number) => raw(x + dx, y + dy);
+  const center = at(0, 0);
+  const horz = at(-1, 0) + at(1, 0);
+  const vert = at(0, -1) + at(0, 1);
+  const diag = at(-1, -1) + at(1, -1) + at(-1, 1) + at(1, 1);
+  const outerHorz = at(-2, 0) + at(2, 0);
+  const outerVert = at(0, -2) + at(0, 2);
+  const scale = (sum: number) => Math.max(0, Math.min(255, Math.floor((sum + 8) / 16)));
+  const own = colorAt(cfa, x, y);
+  return ['r', 'g', 'b'].map(color => {
+    if (color == own) {
+      return center;
+    } else if (color == 'g') {
+      return scale(8 * center + 4 * (horz + vert) - 2 * (outerHorz + outerVert));
+    } else if (own != 'g') {
+      // Red at a blue pixel, or blue at a red one.
+      return scale(12 * center + 4 * diag - 3 * (outerHorz + outerVert));
+    } else if (colorAt(cfa, x + 1, y) == color) {
+      // At a green pixel, the color on its left and right.
+      return scale(10 * center + 8 * horz - 2 * (diag + outerHorz) + outerVert);
+    } else {
+      // At a green pixel, the color above and below it.
+      return scale(10 * center + 8 * vert - 2 * (diag + outerVert) + outerHorz);
+    }
+  });
+}
+
+// The design under test: DemosaicMhc between the ports of a raw input and an RGB output.
+@module('logic')
+function Demosaic(cfa: CFA) {
+  return function (
+    ivalid: IPort<bit>, iready: OPort<bit>, idata: IPort<GrayPxl>,
+    ovalid: OPort<bit>, odata: OPort<RgbPxl>
+  ) {
+    const input = newImgStream(WIDTH, HEIGHT, Gray);
+    input.valid <- ivalid;
+    input.data <- idata;
+    iready <- input.ready;
+    const output = DemosaicMhc(cfa)(input);
+    ovalid <- output.valid;
+    odata <- output.data;
+    output.ready <- 1;
+  }
+}
+
+// Offers the raw pixels in order, each held until it is accepted.
+@module('test')
+function Source(valid: OPort<bit>, ready: IPort<bit>, data: OPort<GrayPxl>) {
+  const pixel = (k: number): GrayPxl => vec(uint8(raw(k % WIDTH, Math.floor(k / WIDTH))));
+  var next = 0;
+  valid.force(1);
+  data.force(pixel(0));
+  monitor.capture([valid, ready], (v, r) => {
+    if (v && r) {
+      next += 1;
+    }
+    if (next < COUNT) {
+      valid.force(1);
+      data.force(pixel(next));
+    } else {
+      valid.force(0);
+    }
+  });
+}
+
+// The patterns that are done, and those that passed: the last one done ends the simulation.
+var done = 0;
+var passed = 0;
+
+// Checks each pixel against the expected one.
+@module('test')
+function Sink(cfa: CFA, valid: IPort<bit>, data: IPort<RgbPxl>) {
+  var received = 0;
+  var errors = 0;
+  monitor.capture([valid, data], (v, d) => {
+    if (v) {
+      const x = received % WIDTH;
+      const y = Math.floor(received / WIDTH);
+      const got = [Number(d[0]), Number(d[1]), Number(d[2])];
+      const expected = expectedAt(cfa, x, y);
+      // Written so that a channel without a value (NaN) is an error.
+      if (!got.every((c, i) => c == expected[i])) {
+        console.log(`ERROR: ${cfa}: (${x}, ${y}), a ${colorAt(cfa, x, y)} pixel: expected ${expected}, got ${got}`);
+        errors += 1;
+      }
+      received += 1;
+    }
+  });
+  sleep(4 * COUNT);
+  console.log(`${cfa}: received ${received} of ${COUNT}, ${errors} errors`);
+  if (received == COUNT && errors == 0) {
+    passed += 1;
+  }
+  done += 1;
+  if (done == 4) {
+    console.log(passed == 4 ? 'PASS' : `FAIL: ${passed} of 4 patterns passed`);
+    endsim();
+  }
+}
+
+@module('test')
+function test_demosaic_mhc() {
+  var ivalid = signal<bit>();
+  var idata = signal<GrayPxl>();
+  // All of the designs take the same raw image, at the same time.
+  var iready = signal<bit>();
+  var iready1 = signal<bit>();
+  var iready2 = signal<bit>();
+  var iready3 = signal<bit>();
+  Source(ivalid, iready, idata);
+
+  var valid0 = signal<bit>();
+  var data0 = signal<RgbPxl>();
+  Demosaic('rggb')(ivalid, iready, idata, valid0, data0);
+  Sink('rggb', valid0, data0);
+
+  var valid1 = signal<bit>();
+  var data1 = signal<RgbPxl>();
+  Demosaic('bggr')(ivalid, iready1, idata, valid1, data1);
+  Sink('bggr', valid1, data1);
+
+  var valid2 = signal<bit>();
+  var data2 = signal<RgbPxl>();
+  Demosaic('grbg')(ivalid, iready2, idata, valid2, data2);
+  Sink('grbg', valid2, data2);
+
+  var valid3 = signal<bit>();
+  var data3 = signal<RgbPxl>();
+  Demosaic('gbrg')(ivalid, iready3, idata, valid3, data3);
+  Sink('gbrg', valid3, data3);
+}
+
+test_demosaic_mhc();
+simulate(-1);

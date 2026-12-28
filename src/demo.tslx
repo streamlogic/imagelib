@@ -1,0 +1,60 @@
+import { IPort, OPort, signal } from "@streamlogic/jackrabbit/core";
+import { GrayPxl, RgbPxl, rgb as rgbPxl } from "./pixel";
+import { MipiCamera, MipiOut, PixelBuf, newImgStream } from "./image";
+import { MosaicLossy, DemosaicLossy, DemosaicHa, DemosaicMhc, CFA, ToGray } from "./conversions";
+import { HueFilter } from "./filters";
+import { ApplyMask, ForkImg } from "./composition";
+
+// The demo pipeline, for a camera of width x height pixels. It is instantiated
+// by the top module of each build: top.tslx (production, tsconfig.json) and
+// top_sim.tslx (simulation, tsconfig.sim.json).
+@module('logic')
+export function Demo<const Width extends number, const Height extends number>(width: Width, height: Height) {
+  return function (
+    vsync: IPort<bit>, hsync: IPort<bit>, de: IPort<bit>, pixel: IPort<GrayPxl>,
+    disp_de: OPort<bit>, disp_last: OPort<bit>, disp_pixel: OPort<GrayPxl>
+  ) {
+    const en = signal<bit>(1);
+    const source = MipiCamera(width, height, 8)(vsync, hsync, de, pixel, en);
+    const rgb = DemosaicLossy('rggb')(source);
+    const cfa = MosaicLossy('rggb')(rgb);
+    MipiOut(cfa, disp_last, disp_de, disp_pixel);
+  }
+}
+
+@module('logic')
+export function Demo2<const Width extends number, const Height extends number, const Pat extends CFA>(width: Width, height: Height, pattern: Pat) {
+  return function (
+    vsync: IPort<bit>, hsync: IPort<bit>, de: IPort<bit>, pixel: IPort<GrayPxl>,
+    disp_de: OPort<bit>, disp_last: OPort<bit>, disp_pixel: OPort<RgbPxl>
+  ) {
+    const black = rgbPxl(0, 0, 0);
+    const en = signal<bit>(1);
+
+    const source = MipiCamera(width, height, 8)(vsync, hsync, de, pixel, en);
+
+    const rgb = DemosaicLossy(pattern)(source);
+    const [rgb1, rgb2] = ForkImg(2)(rgb);
+    const blue = HueFilter(240, 25)(rgb1);
+    const delayed = PixelBuf(32)(rgb2);
+    const masked = ApplyMask(black)(delayed, blue);
+
+    MipiOut(masked, disp_last, disp_de, disp_pixel);
+  }
+}
+
+@module('logic')
+export function Demo3<const Width extends number, const Height extends number, const Pat extends CFA>(width: Width, height: Height, pattern: Pat) {
+  return function (
+    vsync: IPort<bit>, hsync: IPort<bit>, de: IPort<bit>, pixel: IPort<GrayPxl>,
+    disp_de: OPort<bit>, disp_last: OPort<bit>, disp_pixel: OPort<RgbPxl>
+  ) {
+    const black = rgbPxl(0, 0, 0);
+    const en = signal<bit>(1);
+
+    const source = MipiCamera(width, height, 8)(vsync, hsync, de, pixel, en);
+
+    const rgb = DemosaicHa(pattern)(source);
+    MipiOut(rgb, disp_last, disp_de, disp_pixel);
+  }
+}

@@ -1,0 +1,161 @@
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim, Matrix } from "@streamlogic/jackrabbit/core";
+import { UnitAxi } from "@streamlogic/jackrabbit/core/transactional";
+import { BorderFn, kernelMapAxi } from "../src/cores";
+
+// Maps 3x3 windows over an image with each of the border options. The kernel returns its window,
+// so every pixel of every window is checked: the output for (x, y) is the window centered there,
+// with the pixels outside of the image zero, or repeating the nearest one of the image. Two
+// frames follow each other, with different pixels, and each third of them is taken with its own
+// ready pattern.
+const WIDTH = 8;
+const HEIGHT = 6;
+const FRAMES = 2;
+const COUNT = WIDTH * HEIGHT * FRAMES;
+const ROWS = 3;
+const COLS = 3;
+
+type Window = Matrix<3, 3, uint8>;
+
+// The ready patterns: always, one cycle in four, and irregular.
+const PATTERNS = [[1], [0, 0, 0, 1], [1, 1, 0, 1, 0, 0, 1, 1]];
+
+// The pixels all differ, and none is zero: frame, row and column can be read from the value,
+// as 1 + 100 * frame + 10 * y + x.
+function pixelAt(frame: number, x: number, y: number): number {
+  return 1 + 100 * frame + 10 * y + x;
+}
+
+// The k-th pixel of the input.
+function pixel(k: number): number {
+  const i = k % (WIDTH * HEIGHT);
+  return pixelAt(Math.floor(k / (WIDTH * HEIGHT)), i % WIDTH, Math.floor(i / WIDTH));
+}
+
+// The k-th window of the output, row by row.
+function expectedWindow(k: number, border: BorderFn): number[][] {
+  const frame = Math.floor(k / (WIDTH * HEIGHT));
+  const i = k % (WIDTH * HEIGHT);
+  const clamp = (v: number, size: number) => Math.max(0, Math.min(size - 1, v));
+  const rows: number[][] = [];
+  for (var r = 0; r < ROWS; r++) {
+    const row: number[] = [];
+    for (var c = 0; c < COLS; c++) {
+      const x = i % WIDTH + c - 1;
+      const y = Math.floor(i / WIDTH) + r - 1;
+      const cx = clamp(x, WIDTH);
+      const cy = clamp(y, HEIGHT);
+      row.push(border == 'zero' && (cx != x || cy != y) ? 0 : pixelAt(frame, cx, cy));
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+// The design under test: the windows of the image.
+@module('logic')
+function Windows(border: BorderFn) {
+  return function (
+    ivalid: IPort<bit>, iready: OPort<bit>, idata: IPort<uint8>,
+    ovalid: OPort<bit>, oready: IPort<bit>, odata: OPort<Window>
+  ) {
+    const input = UnitAxi.create<uint8>();
+    const output = UnitAxi.create<Window>();
+    input.writer.valid <- ivalid;
+    input.writer.data <- idata;
+    iready <- input.writer.ready;
+    kernelMapAxi({ width: WIDTH, height: HEIGHT }, 3, 3, (window: Window) => window, border)(input.reader, output.writer);
+    ovalid <- output.reader.valid;
+    odata <- output.reader.data;
+    output.reader.ready <- oready;
+  }
+}
+
+// Offers the pixels in order, each held until it is accepted.
+@module('test')
+function Source(valid: OPort<bit>, ready: IPort<bit>, data: OPort<uint8>) {
+  var next = 0;
+  valid.force(1);
+  data.force(uint8(pixel(0)));
+  monitor.capture([valid, ready], (v, r) => {
+    if (v && r) {
+      next += 1;
+    }
+    if (next < COUNT) {
+      valid.force(1);
+      data.force(uint8(pixel(next)));
+    } else {
+      valid.force(0);
+    }
+  });
+}
+
+// The sinks that aren't done yet: the last one ends the simulation.
+var running = 0;
+var failed = false;
+
+// Takes the windows, checking each against the expected one.
+@module('test')
+function Sink(border: BorderFn, valid: IPort<bit>, ready: OPort<bit>, data: IPort<Window>) {
+  var received = 0;
+  var errors = 0;
+  running += 1;
+  monitor.capture([valid, ready, data], (v, r, d) => {
+    if (v && r) {
+      if (received < COUNT) {
+        const show = (rows: any) => [0, 1, 2].map(j => [0, 1, 2].map(i => Number(rows[j][i])).join(' ')).join(' / ');
+        const got = show(d);
+        const expected = show(expectedWindow(received, border));
+        if (got != expected) {
+          const i = received % (WIDTH * HEIGHT);
+          if (errors < 10) {
+            console.log(`ERROR: ${border}: window ${received} (x ${i % WIDTH}, y ${Math.floor(i / WIDTH)}): expected ${expected}, got ${got}`);
+          }
+          errors += 1;
+        }
+      }
+      received += 1;
+    }
+  });
+  for (var i = 0; i < 10 * COUNT && received < COUNT; i++) {
+    const pattern = PATTERNS[Math.floor(received * PATTERNS.length / COUNT)];
+    ready.force(pattern[i % pattern.length]);
+    sleep(1);
+  }
+  // A window too many would come after the last one.
+  ready.force(1);
+  sleep(40);
+  const ok = received == COUNT && errors == 0;
+  console.log(ok ? `${border}: ok` : `${border}: received ${received} of ${COUNT}, ${errors} errors`);
+  failed = failed || !ok;
+  running -= 1;
+  if (running == 0) {
+    console.log(failed ? 'FAIL' : 'PASS');
+    endsim();
+  }
+}
+
+@module('test')
+function test_kernel_map() {
+  var ivalid0 = signal<bit>();
+  var iready0 = signal<bit>();
+  var idata0 = signal<uint8>();
+  var ovalid0 = signal<bit>();
+  var oready0 = signal<bit>();
+  var odata0 = signal<Window>();
+  Source(ivalid0, iready0, idata0);
+  Sink('zero', ovalid0, oready0, odata0);
+  Windows('zero')(ivalid0, iready0, idata0, ovalid0, oready0, odata0);
+
+  var ivalid1 = signal<bit>();
+  var iready1 = signal<bit>();
+  var idata1 = signal<uint8>();
+  var ovalid1 = signal<bit>();
+  var oready1 = signal<bit>();
+  var odata1 = signal<Window>();
+  Source(ivalid1, iready1, idata1);
+  Sink('repeat', ovalid1, oready1, odata1);
+  Windows('repeat')(ivalid1, iready1, idata1, ovalid1, oready1, odata1);
+}
+
+test_kernel_map();
+simulate(-1);

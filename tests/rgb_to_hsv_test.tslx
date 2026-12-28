@@ -1,0 +1,131 @@
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim } from "@streamlogic/jackrabbit/core";
+import { ToHsv } from "../src/conversions";
+import { newImgStream } from "../src/image";
+import { Rgb, RgbPxl, HsvPxl, rgb } from "../src/pixel";
+
+// Converts a 16x15 RGB image to HSV, with the hue in steps of 2 degrees (0 to 179), and the
+// saturation and the value from 0 to 255. The value must be exact, and the hue and the
+// saturation within one step, as the divisions truncate. A gray has no hue and no saturation:
+// both must be 0.
+const WIDTH = 16;
+const HEIGHT = 15;
+const COUNT = WIDTH * HEIGHT;
+const TOLERANCE = 1;
+
+// Every combination of these levels, dark ones included, where rounding weighs most.
+const LEVELS = [0, 1, 10, 64, 200, 255];
+const GRID = LEVELS.length ** 3;
+// Then hues next to 0, on both sides, and other grays.
+const EXTRA = [
+  [255, 0, 5], [255, 5, 0], [200, 10, 14], [200, 14, 10], [128, 0, 127], [255, 254, 255], [254, 255, 255], [3, 2, 2],
+  [2, 2, 2], [5, 5, 5], [16, 16, 16], [32, 32, 32], [50, 50, 50], [77, 77, 77], [99, 99, 99], [127, 127, 127],
+  [128, 128, 128], [129, 129, 129], [150, 150, 150], [180, 180, 180], [222, 222, 222], [240, 240, 240], [253, 253, 253], [254, 254, 254],
+];
+
+function input(k: number): number[] {
+  const n = LEVELS.length;
+  return k < GRID ? [LEVELS[Math.floor(k / (n * n))], LEVELS[Math.floor(k / n) % n], LEVELS[k % n]] : EXTRA[k - GRID];
+}
+
+// The exact conversion, not rounded.
+function exact(pxl: number[]): number[] {
+  const r = pxl[0];
+  const g = pxl[1];
+  const b = pxl[2];
+  const max = Math.max(r, g, b);
+  const diff = max - Math.min(r, g, b);
+  if (diff == 0) {
+    return [0, 0, max];
+  }
+  const degrees = r == max ? 60 * (g - b) / diff : g == max ? 60 * (b - r) / diff + 120 : 60 * (r - g) / diff + 240;
+  return [((degrees + 360) % 360) / 2, 255 * diff / max, max];
+}
+
+// Whether a pixel is close enough to the exact one. Written so that a channel without a value
+// (NaN) isn't.
+function matches(got: number[], expected: number[]): boolean {
+  const turn = Math.abs(got[0] - expected[0]);
+  const hue = Math.min(turn, 180 - turn); // 179 is next to 0
+  const tolerance = expected[1] == 0 ? 0 : TOLERANCE;
+  return got[0] < 180 && hue <= tolerance && Math.abs(got[1] - expected[1]) <= tolerance && got[2] == expected[2];
+}
+
+// The design under test: ToHsv between the ports of an RGB input and an HSV output.
+@module('logic')
+function RgbToHsv(
+  ivalid: IPort<bit>, iready: OPort<bit>, idata: IPort<RgbPxl>,
+  ovalid: OPort<bit>, oready: IPort<bit>, odata: OPort<HsvPxl>
+) {
+  const input = newImgStream(WIDTH, HEIGHT, Rgb);
+  input.valid <- ivalid;
+  input.data <- idata;
+  iready <- input.ready;
+  const output = ToHsv()(input);
+  ovalid <- output.valid;
+  odata <- output.data;
+  output.ready <- oready;
+}
+
+// Offers the pixels in order, each held until it is accepted.
+@module('test')
+function Source(valid: OPort<bit>, ready: IPort<bit>, data: OPort<RgbPxl>) {
+  const pixel = (k: number) => {
+    const pxl = input(k);
+    return rgb(uint8(pxl[0]), uint8(pxl[1]), uint8(pxl[2]));
+  };
+  var next = 0;
+  valid.force(1);
+  data.force(pixel(0));
+  monitor.capture([valid, ready], (v, r) => {
+    if (v && r) {
+      next += 1;
+    }
+    if (next < COUNT) {
+      valid.force(1);
+      data.force(pixel(next));
+    } else {
+      valid.force(0);
+    }
+  });
+}
+
+// Takes the pixels, with an irregular ready pattern, checking each against the exact conversion.
+@module('test')
+function Sink(valid: IPort<bit>, ready: OPort<bit>, data: IPort<HsvPxl>) {
+  const pattern = [1, 1, 0, 1, 0, 0, 1, 1];
+  var received = 0;
+  var errors = 0;
+  monitor.capture([valid, ready, data], (v, r, d) => {
+    if (v && r) {
+      const got = [Number(d[0]), Number(d[1]), Number(d[2])];
+      const expected = exact(input(received));
+      if (!matches(got, expected)) {
+        console.log(`ERROR: rgb ${input(received)}: expected ${expected.map(x => Number(x.toFixed(1)))}, got ${got}`);
+        errors += 1;
+      }
+      received += 1;
+    }
+  });
+  for (var i = 0; i < 4 * COUNT && received < COUNT; i++) {
+    ready.force(pattern[i % pattern.length]);
+    sleep(1);
+  }
+  console.log(received == COUNT && errors == 0 ? 'PASS' : `FAIL: received ${received} of ${COUNT}, ${errors} errors`);
+  endsim();
+}
+
+@module('test')
+function test_rgb_to_hsv() {
+  var ivalid = signal<bit>();
+  var iready = signal<bit>();
+  var idata = signal<RgbPxl>();
+  var ovalid = signal<bit>();
+  var oready = signal<bit>();
+  var odata = signal<HsvPxl>();
+  Source(ivalid, iready, idata);
+  Sink(ovalid, oready, odata);
+  RgbToHsv(ivalid, iready, idata, ovalid, oready, odata);
+}
+
+test_rgb_to_hsv();
+simulate(-1);

@@ -1,0 +1,19 @@
+import { IPort, OPort } from "@streamlogic/jackrabbit/core";
+import { Demo, Demo2 } from "./demo";
+import { GrayPxl, RgbPxl } from "./pixel";
+
+@module('logic')
+function top(
+  vsync: IPort<bit>, hsync: IPort<bit>, de: IPort<bit>, pixel: IPort<GrayPxl>,
+  disp_de: OPort<bit>, disp_last: OPort<bit>, disp_pixel: OPort<GrayPxl>
+) {
+  Demo(1920, 1080)(vsync, hsync, de, pixel, disp_de, disp_last, disp_pixel);
+}
+
+@module('logic')
+function top2(
+  vsync: IPort<bit>, hsync: IPort<bit>, de: IPort<bit>, pixel: IPort<GrayPxl>,
+  disp_de: OPort<bit>, disp_last: OPort<bit>, disp_pixel: OPort<RgbPxl>
+) {
+  Demo2(1920, 1080, 'bggr')(vsync, hsync, de, pixel, disp_de, disp_last, disp_pixel);
+}

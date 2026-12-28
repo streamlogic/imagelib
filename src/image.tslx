@@ -1,0 +1,136 @@
+import { Signal, IPort, OPort, IStream, OStream, signal, UNTIL, Vector, asLogic } from "@streamlogic/jackrabbit/core";
+import { rtlport, control } from "@streamlogic/jackrabbit/core/transactional";
+import { FifoAxi, FifoFWFT } from "./fifolib";
+import { AnyPxlType, PxlValueType, pxlTypeVal } from "./pixel";
+
+@rtlport()
+export class ImgStream<const W extends number, const H extends number, const PT extends AnyPxlType> {
+  pixelType: PT;
+  width: W;
+  height: H;
+
+  data: Signal<PxlValueType<PT>>;
+  @control('valid')
+  valid: Signal<bit>;
+  @control('ready')
+  ready: Signal<bit>;
+
+  constructor(width: W, height: H, ty: PT) {
+    this.width = width;
+    this.height = height;
+    this.pixelType = ty;
+    this.data = signal<PxlValueType<PT>>();
+    this.valid = signal<bit>();
+    this.ready = signal<bit>();
+  }
+
+  read(): PxlValueType<PT> {
+    this.ready <- 1;
+    UNTIL(this.valid);
+    return this.data.current;
+  }
+
+  write(out: PxlValueType<PT>) {
+    this.data.force(out);
+    UNTIL(this.ready);
+  }
+
+  reader (): ImgStream.R<PxlValueType<PT>> {
+    return this;
+  }
+
+  writer(): ImgStream.W<PxlValueType<PT>> {
+    return this;
+  }
+}
+
+export namespace ImgStream {
+    export interface R<T> extends IStream<T> {
+	    data: IPort<T>;
+	    valid: IPort<bit>;
+	    ready: OPort<bit>;
+    }
+
+    export interface W<T> extends OStream<T> {
+	    data: OPort<T>;
+	    valid: OPort<bit>;
+	    ready: IPort<bit>;
+    }
+
+    export function create<const Width extends number, const Height extends number, const T extends AnyPxlType>(width: Width, height: Height, ty: T) {
+	    const io = new ImgStream<Width, Height, T>(width, height, ty);
+	    return { reader: io, writer: io };
+    }
+}
+
+export function newImgStream<const Width extends number, const Height extends number, const T extends AnyPxlType>(width: Width, height: Height, ty: T): ImgStream<Width, Height, T> {
+  return new ImgStream<Width, Height, T>(width, height, ty);
+}
+
+@module('logic')
+export function MipiCamera<const Width extends number, const Height extends number, const Bits extends number>(width: Width, height: Height, bits: Bits) {
+    const ty = pxlTypeVal('gray', 1, bits);
+    return function (
+    vsync: IPort<bit>, hsync: IPort<bit>, de: IPort<bit>, pixel: IPort<Vector<1, UInt<Bits>>>,
+    stream_en: IPort<bit>
+  ) {
+    const output = newImgStream(width, height, ty);
+    const ostream = output.writer();
+
+    var vsync_d = signal<bit>();
+    var eof = signal<bit>();
+    var frame_en = signal<bit>(0);
+
+    vsync_d <<- vsync;
+    eof <- ~vsync & vsync_d;
+
+    frame_en <<- 1 if eof & stream_en;
+    frame_en <<- 0 if !stream_en;
+
+    var fifo_full = signal<bit>();
+    var fifo_we = signal<bit>();
+    var fifo_empty = signal<bit>();
+    var fifo_dout = signal<Vector<1, UInt<Bits>>>();
+    var fifo_rd = signal<bit>();
+
+    fifo_we <- hsync & de & frame_en;
+    fifo_rd <- ostream.ready & ~fifo_empty;
+
+    FifoFWFT(fifo_we, pixel, fifo_full, fifo_rd, fifo_dout, fifo_empty);
+
+    ostream.valid <- ~fifo_empty;
+    ostream.data <- fifo_dout;
+
+    return output;
+  }
+}
+
+@module('logic')
+export function MipiOut<const Width extends number, const Height extends number, T extends AnyPxlType>(
+  img: ImgStream<Width, Height, T>,
+  last: OPort<bit>, de: OPort<bit>, pixel: OPort<PxlValueType<T>>
+) {
+  const istream = img.reader();
+  const end_count = uint32(img.width) * uint32(img.height) - 1;
+  var counter = signal<uint32>(0);
+
+  counter <<- 0 if last & istream.valid;
+  counter <<- counter + 1 if istream.valid;
+  last <- counter === end_count;
+
+  istream.ready <- 1;
+
+  pixel <- istream.data;
+  de <- istream.valid;
+}
+
+@module('logic')
+export function PixelBuf<const D extends number>(depth: D) {
+  return function <const Width extends number, const Height extends number, T extends AnyPxlType>(
+    img: ImgStream<Width, Height, T>
+  ) {
+    const output = newImgStream(img.width, img.height, img.pixelType);
+    FifoAxi(depth, typeOf<PxlValueType<T>>())(img.reader(), output.writer());
+    return output;
+  }
+}
