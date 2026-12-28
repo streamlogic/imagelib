@@ -121,12 +121,12 @@ function demosaicBilinearOutFn(cfa: CFA) {
  * @returns A module that takes a `Gray` stream of raw samples and returns an `Rgb` stream of the same size.
  *
  * @example
- * const rgb = DemosaicBinlinear('rggb')(raw);
+ * const rgb = DemosaicBilinear('rggb')(raw);
  *
  * @see {@link DemosaicMhc} and {@link DemosaicHa} for sharper results.
  */
 @module('logic')
-export function DemosaicBinlinear(cfa: CFA) {
+export function DemosaicBilinear(cfa: CFA) {
   return function <const Width extends number, const Height extends number>(img: ImgStream<Width, Height, GrayT>) {
     const averages = UnitAxi.create<Vector<5, uint8>>();
     kernelMapAxi({ width: img.width, height: img.height }, 3, 3, demosaicBilinearFn, 'mirror')(img.reader(), averages.writer);
@@ -171,7 +171,7 @@ function demosaicMhcFn(tile: Matrix<5, 5, GrayPxl>): Vector<5, uint8> {
  *
  * This is bilinear interpolation corrected by the gradient of the color sampled at the pixel, with
  * fixed linear 5x5 filters. The results are rounded and clamped to 0-255, and the borders are
- * mirrored. It is sharper than {@link DemosaicBinlinear}, for 4 line buffers instead of 2.
+ * mirrored. It is sharper than {@link DemosaicBilinear}, for 4 line buffers instead of 2.
  *
  * The input stalls for 2 cycles after each row, and for 2 rows after each frame, while the window drains.
  *

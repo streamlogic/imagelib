@@ -1,11 +1,11 @@
 import { IPort, OPort, signal, sleep, monitor, simulate, endsim, vec } from "@streamlogic/jackrabbit/core";
-import { CFA, DemosaicBinlinear } from "../src/conversions";
+import { CFA, DemosaicBilinear } from "../src/conversions";
 import { newImgStream } from "../src/image";
 import { Gray, GrayPxl, RgbPxl } from "../src/pixel";
 
 // Demosaics an 8x6 raw image with each of the CFA patterns. The color a pixel was taken with is
 // kept, and each of the other two is the average of the neighbors of that color, rounded down.
-// DemosaicBinlinear uses the 'mirror' border, so the pixels on the edges are checked too.
+// DemosaicBilinear uses the 'mirror' border, so the pixels on the edges are checked too.
 const WIDTH = 8;
 const HEIGHT = 6;
 const COUNT = WIDTH * HEIGHT;
@@ -50,7 +50,7 @@ function expectedAt(cfa: CFA, x: number, y: number): number[] {
   });
 }
 
-// The design under test: DemosaicBinlinear between the ports of a raw input and an RGB output.
+// The design under test: DemosaicBilinear between the ports of a raw input and an RGB output.
 @module('logic')
 function Demosaic(cfa: CFA) {
   return function (
@@ -61,7 +61,7 @@ function Demosaic(cfa: CFA) {
     input.valid <- ivalid;
     input.data <- idata;
     iready <- input.ready;
-    const output = DemosaicBinlinear(cfa)(input);
+    const output = DemosaicBilinear(cfa)(input);
     ovalid <- output.valid;
     odata <- output.data;
     output.ready <- 1;
