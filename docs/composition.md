@@ -85,5 +85,6 @@ A module that takes a stream of any pixel type and returns an array of `n` strea
 ```ts
 const [a, b] = ForkImg(2)(img);
 const mask = HueFilter(256, 25)(a);
-const masked = ApplyMask(rgb(0, 0, 0))(PixelBuf(32)(b), mask);
+const delayed = PixelBuf(32)(b);
+const masked = ApplyMask(rgb(0, 0, 0))(delayed, mask);
 ```

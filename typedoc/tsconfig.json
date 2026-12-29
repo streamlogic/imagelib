@@ -13,6 +13,7 @@
     "jackrabbit-globals.d.ts",
     "../dist/conversions.d.ts",
     "../dist/composition.d.ts",
-    "../dist/filters.d.ts"
+    "../dist/filters.d.ts",
+    "../dist/image.d.ts"
   ]
 }

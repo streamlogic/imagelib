@@ -1,4 +1,13 @@
-# Jackrabbit FPGA Image Processing Library
+# JackRabbit FPGA Image Processing Library
+
+This is a **limited preview** library of image processing modules for FPGAs.  It's implemented in the new JackRabbit system-design
+language.  The preview is limited to fixed-resolution images and includes only a subset of the whole library.
+
+You **do not need to clone this repository**, clone the [imagelib-example](https://github.com/streamlogic/imagelib-example.git) as a template to create your own pipeline.
+
+## Images and Pixels
+
+For fixed-resolution modules, an image is simply an AXI stream of pixels.  The pixel type includes both the shape of the data (bit width and number of channels) and a kind that indicates the format of the pixel data (`'rgb' | 'rgba' | 'yuv422' | 'yuv' | 'hsv' | 'gray' | 'uvec' | 'svec'`).
 
 ## Modules
 
@@ -32,3 +41,11 @@
 |---|---|
 | [Channel](docs/filters.md#channel) | Extract one channel as a gray image |
 | [HueFilter](docs/filters.md#huefilter) | Select the pixels close to a hue, as a binary mask |
+
+### Image
+
+| Function | Description |
+|---|---|
+| [MipiCamera](docs/image.md#mipicamera) | Turn parallel camera signals into an image stream |
+| [MipiOut](docs/image.md#mipiout) | Turn an image stream into parallel video signals |
+| [PixelBuf](docs/image.md#pixelbuf) | Buffer an image stream in a FIFO |
