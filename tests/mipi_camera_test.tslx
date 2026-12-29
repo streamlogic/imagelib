@@ -1,0 +1,131 @@
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim, vec } from "@streamlogic/jackrabbit/core";
+import { MipiCamera } from "../src/image";
+import { GrayPxl } from "../src/pixel";
+
+// Sends 5 frames to MipiCamera, each larger than its FIFO of 8192 pixels:
+// - 0: whole, but the output stalls until row 70, so that pixels are lost. As many zeros must
+//   take their place, and the others must stay in order.
+// - 1: intact, though it follows a frame with lost pixels.
+// - 2: stream_en falls in the middle of it. It must still be whole.
+// - 3: stream_en rises in the middle of it. It must not be captured at all.
+// - 4: whole.
+const WIDTH = 128;
+const HEIGHT = 80;
+const SIZE = WIDTH * HEIGHT;
+const FRAMES = 5;
+const CAPTURED = [0, 1, 2, 4];
+const ROW_BLANK = 8;
+const FRAME_BLANK = 1500;
+const STALL_ROWS = 70;
+
+// Never 0, which stands for a lost pixel.
+function pixelAt(frame: number, k: number): number {
+  return (frame * 37 + k) % 255 + 1;
+}
+
+// The design under test: MipiCamera between the ports of a camera and an output.
+@module('logic')
+function Camera(
+  vsync: IPort<bit>, hsync: IPort<bit>, de: IPort<bit>, pixel: IPort<GrayPxl>, stream_en: IPort<bit>,
+  ovalid: OPort<bit>, oready: IPort<bit>, odata: OPort<GrayPxl>
+) {
+  const output = MipiCamera(WIDTH, HEIGHT, 8)(vsync, hsync, de, pixel, stream_en);
+  ovalid <- output.valid;
+  odata <- output.data;
+  output.ready <- oready;
+}
+
+// Drives the camera and the ready of the output, and checks the pixels received.
+@module('test')
+function Driver(
+  vsync: OPort<bit>, hsync: OPort<bit>, de: OPort<bit>, pixel: OPort<GrayPxl>, stream_en: OPort<bit>,
+  valid: IPort<bit>, ready: OPort<bit>, data: IPort<GrayPxl>
+) {
+  var received = 0;
+  var errors = 0;
+  var zeros = 0;
+  var next = 0; // the position in frame 0 of the next pixel that may come
+  monitor.capture([valid, ready, data], (v, r, d) => {
+    if (v && r) {
+      const got = Number(d[0]);
+      const index = Math.floor(received / SIZE);
+      const k = received % SIZE;
+      if (index == 0) {
+        if (got == 0) {
+          zeros += 1;
+        } else {
+          while (next < SIZE && pixelAt(0, next) != got) {
+            next += 1;
+          }
+          errors += next < SIZE ? 0 : 1;
+          next += 1;
+        }
+      } else if (index >= CAPTURED.length || got != pixelAt(CAPTURED[index], k)) {
+        if (errors < 5) {
+          console.log(`ERROR: output frame ${index}, pixel ${k}: got ${got}`);
+        }
+        errors += 1;
+      }
+      received += 1;
+    }
+  });
+
+  vsync.force(1);
+  hsync.force(0);
+  de.force(0);
+  pixel.force(vec(uint8(0)));
+  stream_en.force(1);
+  ready.force(0);
+  sleep(4);
+  vsync.force(0);
+  sleep(4);
+  for (var f = 0; f < FRAMES; f++) {
+    vsync.force(1);
+    sleep(4);
+    for (var y = 0; y < HEIGHT; y++) {
+      if (f == 0 && y == STALL_ROWS) {
+        ready.force(1);
+      }
+      if (f == 2 && y == 40) {
+        stream_en.force(0);
+      }
+      if (f == 3 && y == 40) {
+        stream_en.force(1);
+      }
+      hsync.force(1);
+      de.force(1);
+      for (var x = 0; x < WIDTH; x++) {
+        pixel.force(vec(uint8(pixelAt(f, y * WIDTH + x))));
+        sleep(1);
+      }
+      hsync.force(0);
+      de.force(0);
+      sleep(ROW_BLANK);
+    }
+    vsync.force(0);
+    sleep(FRAME_BLANK);
+  }
+  sleep(10000);
+
+  const expected = CAPTURED.length * SIZE;
+  const ok = received == expected && errors == 0 && zeros > 0;
+  console.log(ok ? 'PASS' : `FAIL: received ${received} of ${expected}, ${errors} errors, ${zeros} zeros`);
+  endsim();
+}
+
+@module('test')
+function test_mipi_camera() {
+  var vsync = signal<bit>();
+  var hsync = signal<bit>();
+  var de = signal<bit>();
+  var pixel = signal<GrayPxl>();
+  var stream_en = signal<bit>();
+  var ovalid = signal<bit>();
+  var oready = signal<bit>();
+  var odata = signal<GrayPxl>();
+  Driver(vsync, hsync, de, pixel, stream_en, ovalid, oready, odata);
+  Camera(vsync, hsync, de, pixel, stream_en, ovalid, oready, odata);
+}
+
+test_mipi_camera();
+simulate(-1);
