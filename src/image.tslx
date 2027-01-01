@@ -31,7 +31,8 @@ export class ImgStream<const W extends number, const H extends number, const PT 
   }
 
   write(out: PxlValueType<PT>) {
-    this.data.force(out);
+    this.data <- out;
+    this.valid <- 1;
     UNTIL(this.ready);
   }
 

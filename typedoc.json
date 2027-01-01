@@ -9,7 +9,8 @@
     "dist/conversions.d.ts",
     "dist/composition.d.ts",
     "dist/filters.d.ts",
-    "dist/image.d.ts"
+    "dist/image.d.ts",
+    "dist/simulation.d.ts"
   ],
   "out": "docs",
   "readme": "none",

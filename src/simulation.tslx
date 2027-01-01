@@ -1,0 +1,170 @@
+import sharp from "sharp";
+import { Signal, signal, stimulus, vec } from "@streamlogic/jackrabbit/core";
+import { CFA } from './conversions';
+import { ImgStream, newImgStream } from './image';
+import { AnyPxlType, PxlValueType, pxlTypeVal } from './pixel';
+
+// Test modules that read and write image files. They need sharp, an optional dependency.
+
+interface ImageData {
+  data: ArrayLike<number>;
+  width: number;
+  height: number;
+  channels: number;
+}
+
+async function readImg(filename: string): Promise<ImageData> {
+  const { info, data } = await sharp(filename).raw().toBuffer({ resolveWithObject: true });
+  const { width, height, channels } = info;
+  return { data, width, height, channels };
+}
+
+// The channels of the 2x2 pixels that the sensor makes of each pixel of the image.
+function cfaMap(pattern: CFA) {
+  switch (pattern) {
+    case 'rggb':
+      return [[0, 1], [1, 2]];
+    case 'bggr':
+      return [[2, 1], [1, 0]];
+    case 'grbg':
+      return [[1, 0], [2, 1]];
+    case 'gbrg':
+      return [[1, 2], [0, 1]];
+  }
+}
+
+async function readImgAsCFA(filename: string, pattern: CFA): Promise<ImageData> {
+  const img = await readImg(filename);
+  if (img.channels < 3) {
+    throw new Error(`${filename} must be a color image`);
+  }
+  const width = 2 * img.width;
+  const height = 2 * img.height;
+  const offsets = cfaMap(pattern);
+  const data = new Uint8Array(width * height);
+  for (var y = 0; y < height; y++) {
+    for (var x = 0; x < width; x++) {
+      const pos = ((y >> 1) * img.width + (x >> 1)) * img.channels;
+      data[y * width + x] = img.data[pos + offsets[y & 1][x & 1]];
+    }
+  }
+  return { data, width, height, channels: 1 };
+}
+
+// Converts a sample from one full scale to another: 255 of 8 bits is 1 of 1 bit and 1023 of 10.
+function rescale(value: number, fromBits: number, toBits: number) {
+  return fromBits == toBits ? value : Math.round(value * (2 ** toBits - 1) / (2 ** fromBits - 1));
+}
+
+// Sends an image once it is read.
+@module('test')
+async function sendImg<const W extends number, const H extends number, const PT extends AnyPxlType>(output: ImgStream<W, H, PT>, filename: string, image: Promise<ImageData>) {
+  const { width, height, pixelType } = output;
+  const img = await image;
+  if (img.width != width || img.height != height) {
+    throw new Error(`${filename} gives a stream of ${img.width}x${img.height} pixels, not ${width}x${height}`);
+  }
+  if (img.channels != pixelType.channels && !(pixelType.kind == 'rgb' && img.channels == 4)) {
+    throw new Error(`${filename} has ${img.channels} channels, not ${pixelType.channels}`);
+  }
+  const writer = output.writer();
+  var pos = 0;
+  for (var k = 0; k < width * height; k++) {
+    const pixel = [];
+    for (var c = 0; c < pixelType.channels; c++) {
+      pixel.push(rescale(img.data[pos + c], 8, pixelType.bitsPerChannel));
+    }
+    writer.write(vec(...pixel) as PxlValueType<PT>);
+    pos += img.channels;
+  }
+}
+
+/**
+ * Reads an image file and sends it as a stream of one frame.
+ * A test module, for simulation only.
+ *
+ * @param xres The width of the image which must match the the file.
+ * @param yres The height of the image which must match the the file.
+ * @param ty The type of the pixels.
+ * @param filename The image filename, in any format that sharp reads.
+ * @returns A module without ports that returns the stream.
+ *
+ * @example
+ * const input = ReadImgToStream(160, 120, Rgb, 'images/input.png')();
+ */
+@module('test')
+export function ReadImgToStream<const Width extends number, const Height extends number, const T extends AnyPxlType>(xres: Width, yres: Height, ty: T, filename: string) {
+  return function () {
+    const output = newImgStream(xres, yres, ty);
+    // stimulus() starts it without waiting, so that the stream is returned before its pixels are sent
+    stimulus(() => sendImg(output, filename, readImg(filename)));
+    return output;
+  }
+}
+
+/**
+ * Reads a color image file and sends the raw pixels that a sensor with a Bayer color filter array would give.
+ * A test module, for simulation only.
+ *
+ * Each pixel of the file becomes the 2x2 pixels of the pattern, so the stream has twice the width and height of the file.
+ *
+ * @param xres The width of the stream (twice the width of the file).
+ * @param yres The height of the stream (twice the height of the file).
+ * @param bits The number of sensor bits per pixel.
+ * @param pattern The CFA pattern, e.g., 'bggr', 'rggb', etc.
+ * @param filename The image filename, in any format that sharp reads.
+ * @returns A module without ports that returns the stream of `'gray'` pixels of `bits` bits.
+ *
+ * @example
+ * const raw = SimCfaSensor(320, 240, 8, 'bggr', 'images/input.png')();
+ * const rgb = DemosaicBilinear('bggr')(raw);
+ */
+@module('test')
+export function SimCfaSensor<const Width extends number, const Height extends number, const Bits extends number>(xres: Width, yres: Height, bits: Bits, pattern: CFA, filename: string) {
+  return function () {
+    const output = newImgStream(xres, yres, pxlTypeVal('gray', 1, bits));
+    stimulus(() => sendImg(output, filename, readImgAsCFA(filename, pattern)));
+    return output;
+  }
+}
+
+// Receives an image and writes it, then sets done.
+@module('test')
+function saveImg<const W extends number, const H extends number, const PT extends AnyPxlType>(stream: ImgStream<W, H, PT>, filename: string, done: Signal<bit>) {
+  const { width, height } = stream;
+  const { channels, bitsPerChannel } = stream.pixelType;
+  if (channels != 1 && channels != 3 && channels != 4) {
+    throw new Error(`Can't write pixels of ${channels} channels to ${filename}`);
+  }
+  const data = new Uint8Array(width * height * channels);
+  const reader = stream.reader();
+  for (var pos = 0; pos < data.length; pos += channels) {
+    const pixel = reader.read();
+    for (var c = 0; c < channels; c++) {
+      data[pos + c] = rescale(Number(pixel[c]), bitsPerChannel, 8);
+    }
+  }
+  sharp(data, { raw: { width, height, channels } }).toFile(filename).then(() => done.force(1));
+}
+
+/**
+ * Receives one frame of a stream and writes it to an image file. A test module, for simulation only.
+ *
+ * The module returns a signal that is 0 until the file is written, and then 1.  Use the done signal to ensure the
+ * file is written before ending simulation.
+ *
+ * @param filename The image filename. Its extension gives the format.
+ * @returns A module that takes the stream, of pixels with 1, 3 or 4 channels, and returns the done signal.
+ *
+ * @example
+ * const done = WriteImgFromStream('images/output.png')(output);
+ * monitor.watch(done, () => endsim());
+ */
+@module('test')
+export function WriteImgFromStream(filename: string) {
+  return function<const W extends number, const H extends number, const PT extends AnyPxlType>(stream: ImgStream<W, H, PT>) {
+    const done = signal<bit>(0);
+    stimulus(() => saveImg(stream, filename, done));
+    return done;
+  }
+}

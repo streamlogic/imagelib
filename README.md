@@ -49,3 +49,13 @@ For fixed-resolution modules, an image is simply an AXI stream of pixels.  The p
 | [MipiCamera](docs/image.md#mipicamera) | Turn parallel camera signals into an image stream |
 | [MipiOut](docs/image.md#mipiout) | Turn an image stream into parallel video signals |
 | [PixelBuf](docs/image.md#pixelbuf) | Buffer an image stream in a FIFO |
+
+### Simulation
+
+Test modules that connect a pipeline to image files. They need [sharp](https://sharp.pixelplumbing.com) (`npm install --save-dev sharp`).
+
+| Function | Description |
+|---|---|
+| [ReadImgToStream](docs/simulation.md#readimgtostream) | Read an image file as a stream |
+| [SimCfaSensor](docs/simulation.md#simcfasensor) | Read an image file as the Bayer pixels of a sensor |
+| [WriteImgFromStream](docs/simulation.md#writeimgfromstream) | Write a stream to an image file, and signal when it is written |

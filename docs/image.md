@@ -12,9 +12,9 @@
 
 Converts the parallel video signals of a camera, such as the output of a MIPI receiver, to an image stream.
 
-Capture starts at the first falling edge of `vsync` with `stream_en` high, so that the stream begins with a whole frame. From then on, a pixel is taken in each cycle where `hsync` and `de` are both high. Clearing `stream_en` stops the capture at the end of the frame, on the next falling edge of `vsync`, so the stream always ends with a whole frame.
+Capture starts at the first falling edge of `vsync` with `stream_en` high, so that the stream begins with a whole frame. Clearing `stream_en` stops the capture at the end of the frame, on the next falling edge of `vsync`, so the stream always ends with a whole frame.
 
-A camera can't wait, so the pixels go through a FIFO of 8192. If the pipeline falls further behind than that, pixels are lost, and a 0 takes the place of each one later, when the camera sends no pixel and the FIFO has room. The rest of the row is shifted, or more if the FIFO stays full, but the frame keeps its size. The next frames are intact as long as the blanking is enough to make up for the lost pixels.
+A camera can't wait, so the pixels go through a FIFO of 8192. If the pipeline falls further behind than that, pixels are lost.
 
 #### Type Parameters
 
@@ -52,7 +52,7 @@ The number of bits per pixel.
 
 #### Returns
 
-A module that takes the ports `vsync`, `hsync`, `de` (data enable), `pixel` and `stream_en`, all synchronous to the clock of the module, and returns a stream of `'gray'` pixels of `bits` bits. For a color sensor, these are the raw Bayer samples.
+A module that takes the ports `vsync`, `hsync`, `de` (data enable), `pixel` and `stream_en`, and returns a stream of `'gray'` pixels of `bits` bits.
 
 (`vsync`, `hsync`, `de`, `pixel`, `stream_en`) => `ImgStream`\<`Width`, `Height`, `PxlTypeOf`\<`"gray"`, `1`, `Bits`\>\>
 
@@ -71,7 +71,7 @@ const rgb = DemosaicBilinear('rggb')(raw);
 
 Converts an image stream to parallel video signals, for a display or a MIPI transmitter.
 
-The pixels are output as they arrive, without a buffer or any blanking, and the receiver can't make the stream wait. It has no generics to give first, and is applied directly to the image and the ports.
+The pixels are output as they arrive, without a buffer or any blanking, and the receiver can't make the stream wait.
 
 #### Type Parameters
 
@@ -129,7 +129,7 @@ MipiOut(rgb, disp_last, disp_de, disp_pixel);
 
 > **PixelBuf**\<`D`\>(`depth`): \<`Width`, `Height`, `T`\>(`img`) => `ImgStream`\<`Width`, `Height`, `T`\>
 
-Buffers an image stream in a FIFO, in block RAM, without changing it.
+Buffers an image stream in a FIFO without changing it.
 
 Its main use is to balance paths of different latency that split at a `ForkImg` and meet again, as at an `ApplyMask`: put it on the faster path, deep enough to cover the difference. It also absorbs the stalls of a module downstream.
 

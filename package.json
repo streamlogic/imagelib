@@ -1,6 +1,6 @@
 {
   "name": "@streamlogic/imagelib",
-  "version": "0.1.0-beta.1",
+  "version": "0.1.0-beta.2",
   "license": "Apache-2.0",
   "description": "Image processing modules for JackRabbit",
   "author": "StreamLogic LLC",
@@ -22,7 +22,13 @@
     "docs": "npm run build && typedoc"
   },
   "peerDependencies": {
-    "@streamlogic/jackrabbit": "^0.1.0-0"
+    "@streamlogic/jackrabbit": "^0.1.0-beta.4",
+    "sharp": ">=0.33.0"
+  },
+  "peerDependenciesMeta": {
+    "sharp": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
